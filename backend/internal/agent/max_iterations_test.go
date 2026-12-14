@@ -88,6 +88,19 @@ func TestMaxIterationsResult(t *testing.T) {
 	}
 }
 
+func TestSubagentMaxIterationsUsesTerminalSentinel(t *testing.T) {
+	service := &Service{}
+	if service.streamErrorRetryable(errSubagentMaxIterationsReached) {
+		t.Fatal("子 Agent 最大迭代错误不应作为瞬时流错误重试")
+	}
+	if !errors.Is(
+		errors.Join(errors.New("worker failed"), errSubagentMaxIterationsReached),
+		errSubagentMaxIterationsReached,
+	) {
+		t.Fatal("最大迭代哨兵错误应能被终态分支识别")
+	}
+}
+
 func TestFinalizeRetestAtIterationLimit(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
 	now := time.Now().UTC()

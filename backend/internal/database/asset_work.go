@@ -29,7 +29,8 @@ const (
 	AssetWorkReopened      = "reopened"
 	AssetWorkDerived       = "derived"
 
-	AssetUserStopReason = "user_asset_stopped"
+	AssetUserStopReason      = "user_asset_stopped"
+	assetHTTPProbeWaitReason = "等待 HTTP 探测完成"
 )
 
 var (
@@ -138,6 +139,31 @@ func (db *DB) SyncProjectAssetWork(
 	groups := buildProjectAssetWorkGroups(assets, profiles)
 	now := time.Now().UTC()
 	for _, group := range groups {
+		representative := group.Representative
+		profile := profiles[representative.ID]
+		duplicateOf := strings.TrimSpace(profile.DuplicateOfAsset)
+		if duplicateOf == "" || !projectAssetWorkGroupContains(group, duplicateOf) {
+			continue
+		}
+		profile.DuplicateOfAsset = ""
+		profile.PriorityScore, profile.PriorityReason = scoreAssetHTTPProfile(profile)
+		profiles[representative.ID] = profile
+		if _, err := db.ExecContext(
+			ctx,
+			`UPDATE asset_http_profiles
+			 SET duplicate_of_asset_id = '', priority_score = ?, priority_reason = ?, updated_at = ?
+			 WHERE project_id = ? AND asset_id = ? AND duplicate_of_asset_id = ?`,
+			profile.PriorityScore,
+			profile.PriorityReason,
+			now.Unix(),
+			projectID,
+			representative.ID,
+			duplicateOf,
+		); err != nil {
+			return err
+		}
+	}
+	for _, group := range groups {
 		asset := group.Representative
 		current, ok := existing[asset.ID]
 		authorization := assetAuthorizationState(project.Scope, asset)
@@ -162,8 +188,21 @@ func (db *DB) SyncProjectAssetWork(
 		case authorization != AssetAuthorizationAuthorized:
 			state = AssetWorkBlocked
 			reason = "资产尚未获得项目测试授权"
+		case profiles[asset.ID].DuplicateOfAsset != "":
+			state = AssetWorkDerived
+			reason = fmt.Sprintf(
+				"HTTP 页面重复，由代表资产 %s 执行测试",
+				profiles[asset.ID].DuplicateOfAsset,
+			)
+		case assetRequiresHTTPProbe(asset.Kind) &&
+			!assetHTTPProfileReady(profiles[asset.ID]):
+			state = AssetWorkBlocked
+			reason = assetHTTPProbeBlockedReason(profiles[asset.ID])
 		}
 		priority := group.Priority
+		if ok && isActiveAssetWork(current) && current.Priority > priority {
+			priority = current.Priority
+		}
 		if !ok {
 			_, err = db.ExecContext(
 				ctx,
@@ -210,6 +249,15 @@ func (db *DB) SyncProjectAssetWork(
 			(current.WorkState == AssetWorkQueued || current.WorkState == AssetWorkReopened) {
 			nextState = current.WorkState
 			nextReason = current.StateReason
+		} else if state == AssetWorkQueued &&
+			current.WorkState == AssetWorkBlocked &&
+			current.StateReason == assetHTTPProbeWaitReason {
+			nextState = AssetWorkQueued
+			nextReason = ""
+		} else if state == AssetWorkQueued &&
+			current.WorkState == AssetWorkDerived {
+			nextState = AssetWorkQueued
+			nextReason = ""
 		}
 		if authorization != AssetAuthorizationAuthorized && isActiveAssetWork(current) {
 			nextState = AssetWorkBlocked
@@ -297,14 +345,12 @@ func (db *DB) SyncProjectAssetWork(
 			if !ok {
 				continue
 			}
-			if !isActiveAssetWork(current) &&
-				current.WorkState != AssetWorkQueued &&
-				current.WorkState != AssetWorkReopened {
+			if current.WorkState == AssetWorkComplete {
 				continue
 			}
 			reason := fmt.Sprintf(
 				"重复站点入口，由代表资产 %s 执行测试",
-				group.Representative.ID,
+				firstNonEmptyString(group.Representative.Value, group.Representative.ID),
 			)
 			if _, err := db.ExecContext(
 				ctx,
@@ -312,7 +358,7 @@ func (db *DB) SyncProjectAssetWork(
 				 SET work_state = ?, state_reason = ?, priority = ?,
 				     lease_owner = '', lease_conversation_id = '', lease_until = 0, updated_at = ?
 				 WHERE project_id = ? AND asset_id = ?`,
-				AssetWorkBlocked,
+				AssetWorkDerived,
 				reason,
 				group.Priority,
 				now.Unix(),
@@ -326,11 +372,182 @@ func (db *DB) SyncProjectAssetWork(
 	return nil
 }
 
+func assetHTTPProbeBlockedReason(profile AssetHTTPProfile) string {
+	switch strings.ToLower(strings.TrimSpace(profile.ProbeState)) {
+	case AssetHTTPProbeFailed:
+		reason := "HTTP 探测失败"
+		if probeError := strings.TrimSpace(profile.ProbeError); probeError != "" {
+			runes := []rune(probeError)
+			if len(runes) > 160 {
+				runes = runes[:160]
+			}
+			reason += "：" + string(runes)
+		}
+		return reason
+	case AssetHTTPProbeRetryPending:
+		return "等待 HTTP 探测重试"
+	default:
+		return assetHTTPProbeWaitReason
+	}
+}
+
+func projectAssetWorkGroupContains(group projectAssetWorkGroup, assetID string) bool {
+	assetID = strings.TrimSpace(assetID)
+	if assetID == "" {
+		return false
+	}
+	for _, member := range group.Members {
+		if member.ID == assetID {
+			return true
+		}
+	}
+	return false
+}
+
 type projectAssetWorkGroup struct {
 	Key            string
 	Representative Asset
 	Members        []Asset
 	Priority       int
+}
+
+type AssetPortfolioSummary struct {
+	Groups          int `json:"groups"`
+	Representatives int `json:"representatives"`
+	Duplicates      int `json:"duplicates"`
+}
+
+func (db *DB) FinalizeProjectAssetHTTPPortfolio(
+	ctx context.Context,
+	projectID string,
+	ownerUserID string,
+) (AssetPortfolioSummary, error) {
+	var summary AssetPortfolioSummary
+	project, err := db.GetProject(ctx, strings.TrimSpace(projectID), strings.TrimSpace(ownerUserID))
+	if err != nil {
+		return summary, err
+	}
+	assets, err := db.ListProjectAssets(ctx, project.ID, project.OwnerUserID)
+	if err != nil {
+		return summary, err
+	}
+	profiles, err := db.listProjectHTTPProfileMap(ctx, project.ID)
+	if err != nil {
+		return summary, err
+	}
+	type candidate struct {
+		asset    Asset
+		profile  AssetHTTPProfile
+		eligible bool
+		rank     int
+	}
+	groups := map[string][]candidate{}
+	oldRepresentatives := make(map[string]string)
+	for _, asset := range assets {
+		profile, ok := profiles[asset.ID]
+		if !ok || profile.ProbeState != AssetHTTPProbeReady ||
+			strings.TrimSpace(profile.Fingerprint) == "" {
+			continue
+		}
+		if strings.TrimSpace(profile.DuplicateOfAsset) == "" {
+			oldRepresentatives[profile.Fingerprint] = asset.ID
+		}
+		groups[profile.Fingerprint] = append(groups[profile.Fingerprint], candidate{
+			asset:    asset,
+			profile:  profile,
+			eligible: assetTestingEligible(project.Scope, asset),
+			rank:     assetRepresentativeRank(asset, profile),
+		})
+	}
+	workRows, err := db.listProjectAssetWorkRows(ctx, project.ID, project.OwnerUserID)
+	if err != nil {
+		return summary, err
+	}
+	changes := make(map[string]string)
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return summary, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE asset_http_profiles SET duplicate_of_asset_id = ''
+		 WHERE project_id = ?`,
+		project.ID,
+	); err != nil {
+		return summary, err
+	}
+	for fingerprint, items := range groups {
+		sort.SliceStable(items, func(left, right int) bool {
+			if items[left].eligible != items[right].eligible {
+				return items[left].eligible
+			}
+			if items[left].rank != items[right].rank {
+				return items[left].rank < items[right].rank
+			}
+			if items[left].profile.PriorityScore != items[right].profile.PriorityScore {
+				return items[left].profile.PriorityScore > items[right].profile.PriorityScore
+			}
+			previousRepresentative := oldRepresentatives[fingerprint]
+			if items[left].asset.ID == previousRepresentative &&
+				items[right].asset.ID != previousRepresentative {
+				return true
+			}
+			if items[right].asset.ID == previousRepresentative &&
+				items[left].asset.ID != previousRepresentative {
+				return false
+			}
+			if !items[left].asset.CreatedAt.Equal(items[right].asset.CreatedAt) {
+				return items[left].asset.CreatedAt.Before(items[right].asset.CreatedAt)
+			}
+			return items[left].asset.ID < items[right].asset.ID
+		})
+		representativeID := items[0].asset.ID
+		summary.Groups++
+		summary.Representatives++
+		for _, item := range items[1:] {
+			oldRepresentative := strings.TrimSpace(oldRepresentatives[fingerprint])
+			work := workRows[item.asset.ID]
+			if assetRepresentativeTransferNeeded(
+				&work,
+				oldRepresentative != "" && oldRepresentative == item.asset.ID,
+			) {
+				changes[item.asset.ID] = representativeID
+			}
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE asset_http_profiles SET duplicate_of_asset_id = ?
+				 WHERE project_id = ? AND asset_id = ? AND fingerprint = ?`,
+				representativeID,
+				project.ID,
+				item.asset.ID,
+				fingerprint,
+			); err != nil {
+				return summary, err
+			}
+			summary.Duplicates++
+		}
+	}
+	for fromAssetID, toAssetID := range changes {
+		if err := db.reconcileAssetRepresentativeChangeTx(
+			ctx,
+			tx,
+			project.ID,
+			project.OwnerUserID,
+			fromAssetID,
+			toAssetID,
+			time.Now().UTC(),
+		); err != nil {
+			return summary, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return summary, err
+	}
+	if err := db.SyncProjectAssetWork(ctx, project.ID, project.OwnerUserID); err != nil {
+		return summary, err
+	}
+	return summary, nil
 }
 
 func buildProjectAssetWorkGroups(
@@ -340,7 +557,7 @@ func buildProjectAssetWorkGroups(
 	grouped := make(map[string]*projectAssetWorkGroup, len(assets))
 	order := make([]string, 0, len(assets))
 	for _, asset := range assets {
-		key := projectAssetSiteGroupKey(asset)
+		key := projectAssetWorkGroupKey(asset, profiles[asset.ID])
 		group := grouped[key]
 		if group == nil {
 			group = &projectAssetWorkGroup{
@@ -358,6 +575,15 @@ func buildProjectAssetWorkGroups(
 	groups := make([]projectAssetWorkGroup, 0, len(order))
 	for _, key := range order {
 		group := grouped[key]
+		for _, member := range group.Members {
+			profile := profiles[member.ID]
+			if profile.ProbeState == AssetHTTPProbeReady &&
+				strings.TrimSpace(profile.Fingerprint) != "" &&
+				strings.TrimSpace(profile.DuplicateOfAsset) == "" {
+				group.Representative = member
+				break
+			}
+		}
 		group.Priority = projectAssetWorkPriority(group.Representative)
 		profilePriority := 0
 		hasProfile := false
@@ -438,29 +664,11 @@ func projectAssetWorkViewMap(
 	return view
 }
 
-func projectAssetSiteGroupKey(asset Asset) string {
-	kind := strings.ToLower(strings.TrimSpace(asset.Kind))
-	value := strings.TrimSpace(firstNonEmptyString(asset.NormalizedValue, asset.Value))
-	switch kind {
-	case "url":
-		parsed, err := url.Parse(value)
-		if err == nil && strings.TrimSpace(parsed.Hostname()) != "" {
-			port := parsed.Port()
-			if port == "" {
-				switch strings.ToLower(parsed.Scheme) {
-				case "https":
-					port = "443"
-				case "http":
-					port = "80"
-				}
-			}
-			if port == "80" || port == "443" {
-				port = ""
-			}
-			return "host:" + strings.ToLower(parsed.Hostname()) + ":" + port
+func projectAssetWorkGroupKey(asset Asset, profile AssetHTTPProfile) string {
+	if profile.ProbeState == AssetHTTPProbeReady {
+		if fingerprint := strings.TrimSpace(profile.Fingerprint); fingerprint != "" {
+			return "fingerprint:" + fingerprint
 		}
-	case "domain", "ip", "host":
-		return "host:" + strings.ToLower(value) + ":"
 	}
 	return "asset:" + asset.ID
 }
@@ -702,6 +910,46 @@ func (db *DB) GetActiveProjectAssetWorkForConversation(
 	return &item, nil
 }
 
+func (db *DB) ListActiveProjectAssetWorksForConversation(
+	ctx context.Context,
+	projectID string,
+	ownerUserID string,
+	conversationID string,
+) ([]ProjectAssetWork, error) {
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT w.project_id, w.owner_user_id, w.asset_id, a.name, a.kind, a.value,
+		        a.quality_status, a.status, a.criticality, a.risk_score,
+		        w.authorization_state, w.work_state, w.priority, w.state_reason,
+		        w.lease_owner, w.lease_conversation_id, w.lease_until,
+		        w.last_progress_at, w.focus_started_at, w.closeout_reason, w.created_at, w.updated_at
+		 FROM project_asset_work w
+		 JOIN assets a ON a.id = w.asset_id AND a.project_id = w.project_id AND a.owner_user_id = w.owner_user_id
+		 WHERE w.project_id = ? AND w.owner_user_id = ? AND w.lease_conversation_id = ?
+		   AND w.lease_until > ?
+		   AND w.work_state IN ('active', 'testing', 'needs_followup')
+		 ORDER BY CASE WHEN w.focus_started_at > 0 THEN w.focus_started_at ELSE w.created_at END ASC,
+		          w.priority DESC, w.updated_at DESC, w.asset_id ASC`,
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(ownerUserID),
+		strings.TrimSpace(conversationID),
+		time.Now().UTC().Unix(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]ProjectAssetWork, 0)
+	for rows.Next() {
+		item, scanErr := scanProjectAssetWork(rows)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 func (db *DB) ClaimNextProjectAssetWork(
 	ctx context.Context,
 	projectID string,
@@ -718,6 +966,7 @@ func (db *DB) ClaimNextProjectAssetWork(
 		leaseOwner,
 		ttl,
 		nil,
+		0,
 	)
 }
 
@@ -815,6 +1064,12 @@ func (db *DB) SwitchProjectAssetFocus(
 			  AND candidate.asset_id = ?
 			  AND candidate.authorization_state = 'authorized'
 			  AND candidate.work_state IN ('queued', 'reopened', 'needs_followup')
+			  AND EXISTS (
+			    SELECT 1 FROM asset_http_profiles ready_asset
+			    WHERE ready_asset.project_id = candidate.project_id
+			      AND ready_asset.asset_id = candidate.asset_id
+			      AND ready_asset.probe_state = 'triage_ready'
+			  )
 			  AND `+autoResumeClaimableSQL("candidate")+`
 			  AND (candidate.lease_until = 0 OR candidate.lease_until <= ?)
 			LIMIT 1
@@ -956,6 +1211,29 @@ func (db *DB) ClaimNextProjectAssetWorkExcluding(
 		leaseOwner,
 		ttl,
 		excludedAssetIDs,
+		0,
+	)
+}
+
+func (db *DB) ClaimNextProjectAssetWorkForConversationWindow(
+	ctx context.Context,
+	projectID string,
+	ownerUserID string,
+	conversationID string,
+	leaseOwner string,
+	ttl time.Duration,
+	maxActiveAssets int,
+	excludedAssetIDs []string,
+) (*ProjectAssetWork, error) {
+	return db.claimProjectAssetWork(
+		ctx,
+		projectID,
+		ownerUserID,
+		conversationID,
+		leaseOwner,
+		ttl,
+		excludedAssetIDs,
+		maxActiveAssets,
 	)
 }
 
@@ -967,6 +1245,7 @@ func (db *DB) claimNextProjectAssetWork(
 	leaseOwner string,
 	ttl time.Duration,
 	excludedAssetIDs []string,
+	maxActiveAssets int,
 ) (*ProjectAssetWork, error) {
 	return db.claimProjectAssetWork(
 		ctx,
@@ -976,6 +1255,7 @@ func (db *DB) claimNextProjectAssetWork(
 		leaseOwner,
 		ttl,
 		excludedAssetIDs,
+		maxActiveAssets,
 	)
 }
 
@@ -987,6 +1267,7 @@ func (db *DB) claimProjectAssetWork(
 	leaseOwner string,
 	ttl time.Duration,
 	excludedAssetIDs []string,
+	maxActiveAssets int,
 ) (*ProjectAssetWork, error) {
 	projectID = strings.TrimSpace(projectID)
 	ownerUserID = strings.TrimSpace(ownerUserID)
@@ -998,8 +1279,25 @@ func (db *DB) claimProjectAssetWork(
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
 	}
+	if maxActiveAssets < 0 {
+		maxActiveAssets = 0
+	}
 	if err := db.SyncProjectAssetWork(ctx, projectID, ownerUserID); err != nil {
 		return nil, err
+	}
+	now := time.Now().UTC()
+	windowFilter := ""
+	windowArgs := make([]interface{}, 0, 3)
+	if maxActiveAssets > 0 {
+		windowFilter = ` AND (
+			SELECT COUNT(*) FROM project_asset_work AS held
+			WHERE held.project_id = candidate.project_id
+			  AND held.owner_user_id = candidate.owner_user_id
+			  AND held.lease_conversation_id = ?
+			  AND held.lease_until > ?
+			  AND held.work_state IN ('active', 'testing', 'needs_followup')
+		) < ?`
+		windowArgs = append(windowArgs, conversationID, now.Unix(), maxActiveAssets)
 	}
 	excludedFilter := ""
 	excludedArgs := make([]interface{}, 0, len(excludedAssetIDs))
@@ -1009,7 +1307,6 @@ func (db *DB) claimProjectAssetWork(
 			excludedArgs = append(excludedArgs, strings.TrimSpace(assetID))
 		}
 	}
-	now := time.Now().UTC()
 	queryArgs := []interface{}{
 		leaseOwner,
 		conversationID,
@@ -1020,8 +1317,9 @@ func (db *DB) claimProjectAssetWork(
 		projectID,
 		ownerUserID,
 	}
+	queryArgs = append(queryArgs, windowArgs...)
 	queryArgs = append(queryArgs, excludedArgs...)
-	queryArgs = append(queryArgs, now.Unix())
+	queryArgs = append(queryArgs, now.Unix(), conversationID)
 	row := db.QueryRowContext(
 		ctx,
 		`WITH `+autoResumeCandidatesCTE+`
@@ -1038,6 +1336,7 @@ func (db *DB) claimProjectAssetWork(
 			SELECT candidate.project_id, candidate.asset_id
 			FROM project_asset_work AS candidate
 			WHERE candidate.project_id = ? AND candidate.owner_user_id = ?
+			  `+windowFilter+`
 			  `+excludedFilter+`
 			  AND candidate.authorization_state = 'authorized'
 			  AND EXISTS (
@@ -1045,6 +1344,12 @@ func (db *DB) claimProjectAssetWork(
 			    WHERE asset.id = candidate.asset_id
 			      AND asset.project_id = candidate.project_id
 			      AND asset.kind IN ('url', 'domain', 'ip', 'host')
+			  )
+			  AND EXISTS (
+			    SELECT 1 FROM asset_http_profiles ready_asset
+			    WHERE ready_asset.project_id = candidate.project_id
+			      AND ready_asset.asset_id = candidate.asset_id
+			      AND ready_asset.probe_state = 'triage_ready'
 			  )
 			  AND candidate.work_state IN ('queued', 'reopened', 'needs_followup')
 			  AND `+autoResumeClaimableSQL("candidate")+`
@@ -1055,6 +1360,17 @@ func (db *DB) claimProjectAssetWork(
 				           WHEN 'needs_followup' THEN 1
 				           ELSE 2
 				         END,
+				         EXISTS (
+				           SELECT 1
+				           FROM project_test_results AS ready
+				           WHERE ready.project_id = candidate.project_id
+				             AND ready.asset_id = candidate.asset_id
+				             AND ready.origin_conversation_id = ?
+				             AND (
+				               ready.execution_state = 'open'
+				               OR ready.status = 'untested'
+				             )
+				         ) DESC,
 				         candidate.priority DESC,
 				         candidate.updated_at ASC,
 				         candidate.asset_id ASC
@@ -1230,11 +1546,56 @@ func (db *DB) ClaimNextProjectHypothesisForConversationAssetLease(
 	assetID string,
 	ttl time.Duration,
 ) (*ProjectTestResult, error) {
+	return db.claimProjectHypothesisForConversationAssetLease(
+		ctx,
+		projectID,
+		ownerUserID,
+		conversationID,
+		leaseOwner,
+		assetID,
+		"",
+		ttl,
+	)
+}
+
+func (db *DB) ClaimProjectHypothesisForConversationAssetLease(
+	ctx context.Context,
+	projectID string,
+	ownerUserID string,
+	conversationID string,
+	leaseOwner string,
+	assetID string,
+	hypothesisID string,
+	ttl time.Duration,
+) (*ProjectTestResult, error) {
+	return db.claimProjectHypothesisForConversationAssetLease(
+		ctx,
+		projectID,
+		ownerUserID,
+		conversationID,
+		leaseOwner,
+		assetID,
+		hypothesisID,
+		ttl,
+	)
+}
+
+func (db *DB) claimProjectHypothesisForConversationAssetLease(
+	ctx context.Context,
+	projectID string,
+	ownerUserID string,
+	conversationID string,
+	leaseOwner string,
+	assetID string,
+	hypothesisID string,
+	ttl time.Duration,
+) (*ProjectTestResult, error) {
 	projectID = strings.TrimSpace(projectID)
 	ownerUserID = strings.TrimSpace(ownerUserID)
 	conversationID = strings.TrimSpace(conversationID)
 	leaseOwner = strings.TrimSpace(leaseOwner)
 	assetID = strings.TrimSpace(assetID)
+	hypothesisID = strings.TrimSpace(hypothesisID)
 	if projectID == "" || ownerUserID == "" || conversationID == "" ||
 		leaseOwner == "" || assetID == "" {
 		return nil, ErrAssetLeaseLost
@@ -1284,6 +1645,7 @@ func (db *DB) ClaimNextProjectHypothesisForConversationAssetLease(
 		projectID,
 		conversationID,
 		assetID,
+		hypothesisID,
 		false,
 		" AND candidate.execution_scope = '"+ProjectExecutionScopeWebAsset+"'",
 	)
@@ -1335,7 +1697,12 @@ func (db *DB) UpdateProjectAssetWorkState(
 		return fmt.Errorf("资产工作状态不合法")
 	}
 	now := time.Now().UTC()
-	result, err := db.ExecContext(
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(
 		ctx,
 		`UPDATE project_asset_work
 		 SET work_state = ?, state_reason = ?, lease_owner = '', lease_conversation_id = '',
@@ -1359,7 +1726,96 @@ func (db *DB) UpdateProjectAssetWorkState(
 	if affected == 0 {
 		return sql.ErrNoRows
 	}
-	return nil
+	if isClosedAssetWorkState(state) {
+		if _, err := blockOpenProjectHypothesesForAssetTx(
+			ctx,
+			tx,
+			projectID,
+			assetID,
+			reason,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func isClosedAssetWorkState(state string) bool {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case AssetWorkBlocked, AssetWorkAwaitingUser, AssetWorkComplete:
+		return true
+	default:
+		return false
+	}
+}
+
+func blockOpenProjectHypothesesForAssetTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	projectID string,
+	assetID string,
+	reason string,
+) (int64, error) {
+	projectID = strings.TrimSpace(projectID)
+	assetID = strings.TrimSpace(assetID)
+	reason = strings.TrimSpace(reason)
+	if projectID == "" || assetID == "" {
+		return 0, nil
+	}
+	if reason == "" {
+		reason = "资产已关闭，未执行意图停止领取"
+	}
+	reason = "asset_closed: " + reason
+	now := time.Now().UTC().Unix()
+	result, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_test_results
+		 SET status = 'blocked',
+		     execution_state = 'blocked',
+		     outcome_state = 'unknown',
+		     state_reason = ?,
+		     last_finished_at = ?,
+		     updated_at = ?
+		 WHERE project_id = ? AND asset_id = ?
+		   AND (
+		     status IN ('untested', 'paused')
+		     OR execution_state IN ('open', 'paused')
+		   )`,
+		reason,
+		now,
+		now,
+		projectID,
+		assetID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_graph_nodes
+		 SET status = 'blocked',
+		     detail = CASE
+		       WHEN TRIM(detail) = '' THEN ?
+		       WHEN instr(detail, ?) > 0 THEN detail
+		       ELSE detail || char(10) || char(10) || ?
+		     END,
+		     updated_at = ?
+		 WHERE project_id = ? AND asset_id = ? AND kind = 'intent'
+		   AND status IN ('open', 'paused', 'capacity_blocked')`,
+		"状态原因："+reason,
+		reason,
+		"状态原因："+reason,
+		now,
+		projectID,
+		assetID,
+	); err != nil {
+		return 0, err
+	}
+	return affected, nil
 }
 
 func (db *DB) RecentTerminalProjectTestResultsByAsset(
@@ -1463,6 +1919,7 @@ func (db *DB) BlockProjectAssetForAccessFailure(
 	if err := db.SyncProjectAssetWork(ctx, projectID, ownerUserID); err != nil {
 		return 0, err
 	}
+	blockedDetail := AssetAccessBlockedReasonPrefix + ": " + reason
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -1496,7 +1953,7 @@ func (db *DB) BlockProjectAssetForAccessFailure(
 		     updated_at = ?
 		 WHERE project_id = ? AND asset_id = ?
 		   AND status IN ('untested', 'running', 'paused', 'blocked', 'suspicious', 'exhausted')`,
-		AssetAccessBlockedReasonPrefix+": "+reason,
+		blockedDetail,
 		now.Unix(),
 		now.Unix(),
 		projectID,
@@ -1515,8 +1972,8 @@ func (db *DB) BlockProjectAssetForAccessFailure(
 		     updated_at = ?
 		 WHERE project_id = ? AND asset_id = ? AND kind = 'intent'
 		   AND status IN ('untested', 'open', 'running', 'paused', 'blocked', 'capacity_blocked')`,
-		reason,
-		reason,
+		blockedDetail,
+		blockedDetail,
 		now.Unix(),
 		projectID,
 		assetID,
@@ -1536,7 +1993,7 @@ func (db *DB) BlockProjectAssetForAccessFailure(
 		     last_progress_at = ?, updated_at = ?
 		 WHERE project_id = ? AND owner_user_id = ? AND asset_id = ?`,
 		AssetWorkBlocked,
-		reason,
+		blockedDetail,
 		now.Unix(),
 		now.Unix(),
 		projectID,
@@ -1703,7 +2160,12 @@ func (db *DB) ReleaseProjectAssetWork(
 		return fmt.Errorf("资产工作状态不合法")
 	}
 	now := time.Now().UTC()
-	result, err := db.ExecContext(
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(
 		ctx,
 		`UPDATE project_asset_work
 		 SET work_state = ?, state_reason = ?, lease_owner = '', lease_conversation_id = '',
@@ -1728,6 +2190,7 @@ func (db *DB) ReleaseProjectAssetWork(
 		return err
 	}
 	if affected == 0 {
+		_ = tx.Rollback()
 		current, readErr := db.GetProjectAssetWork(ctx, projectID, ownerUserID, assetID)
 		if readErr != nil {
 			return readErr
@@ -1738,7 +2201,51 @@ func (db *DB) ReleaseProjectAssetWork(
 		}
 		return fmt.Errorf("资产工作项不存在或租约不属于当前会话")
 	}
-	return nil
+	if isClosedAssetWorkState(state) {
+		if _, err := blockOpenProjectHypothesesForAssetTx(ctx, tx, projectID, assetID, reason); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (db *DB) ReleaseProjectAssetWorksForConversation(
+	ctx context.Context,
+	projectID string,
+	ownerUserID string,
+	conversationID string,
+	leaseOwner string,
+	state string,
+	reason string,
+) (int64, error) {
+	if strings.TrimSpace(leaseOwner) == "" {
+		return 0, fmt.Errorf("释放资产租约需要 lease_owner")
+	}
+	state, ok := NormalizeAssetWorkState(state)
+	if !ok {
+		return 0, fmt.Errorf("资产工作状态不合法")
+	}
+	now := time.Now().UTC()
+	result, err := db.ExecContext(
+		ctx,
+		`UPDATE project_asset_work
+		 SET work_state = ?, state_reason = ?, lease_owner = '', lease_conversation_id = '',
+		     lease_until = 0, last_progress_at = ?, updated_at = ?
+		 WHERE project_id = ? AND owner_user_id = ? AND lease_conversation_id = ? AND lease_owner = ?
+		   AND work_state IN ('active', 'testing', 'needs_followup')`,
+		state,
+		strings.TrimSpace(reason),
+		now.Unix(),
+		now.Unix(),
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(ownerUserID),
+		strings.TrimSpace(conversationID),
+		strings.TrimSpace(leaseOwner),
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 func (db *DB) CompleteProjectAssetWork(
@@ -1751,7 +2258,12 @@ func (db *DB) CompleteProjectAssetWork(
 	reason string,
 ) error {
 	now := time.Now().UTC()
-	result, err := db.ExecContext(
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(
 		ctx,
 		`UPDATE project_asset_work
 		 SET work_state = 'complete', state_reason = '关闭门禁通过', closeout_reason = ?,
@@ -1776,6 +2288,7 @@ func (db *DB) CompleteProjectAssetWork(
 		return err
 	}
 	if affected == 0 {
+		_ = tx.Rollback()
 		current, readErr := db.GetProjectAssetWork(ctx, projectID, ownerUserID, assetID)
 		if readErr != nil {
 			return readErr
@@ -1786,7 +2299,10 @@ func (db *DB) CompleteProjectAssetWork(
 		}
 		return fmt.Errorf("资产工作项不存在或租约不属于当前会话")
 	}
-	return nil
+	if _, err := blockOpenProjectHypothesesForAssetTx(ctx, tx, projectID, assetID, reason); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (db *DB) ReopenProjectAssetWork(
@@ -1884,6 +2400,19 @@ func isActionableAssetKind(kind string) bool {
 	}
 }
 
+func assetRequiresHTTPProbe(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "ip", "domain", "url", "host":
+		return true
+	default:
+		return false
+	}
+}
+
+func assetHTTPProfileReady(profile AssetHTTPProfile) bool {
+	return strings.EqualFold(strings.TrimSpace(profile.ProbeState), AssetHTTPProbeReady)
+}
+
 func isActiveAssetWork(item ProjectAssetWork) bool {
 	return item.WorkState == AssetWorkActive ||
 		item.WorkState == AssetWorkTesting ||
@@ -1969,10 +2498,14 @@ func assetAuthorizationState(projectScope string, asset Asset) string {
 	if strings.EqualFold(asset.Kind, "source") {
 		return AssetAuthorizationAuthorized
 	}
+	source := NormalizeAssetSource(asset.Source)
+	if source == AssetSourceManual {
+		return AssetAuthorizationAuthorized
+	}
 	scope := strings.TrimSpace(projectScope)
 	if scope == "" {
-		switch NormalizeAssetSource(asset.Source) {
-		case AssetSourceScope, AssetSourceManual, AssetSourceBatch:
+		switch source {
+		case AssetSourceScope, AssetSourceBatch:
 			return AssetAuthorizationAuthorized
 		default:
 			return AssetAuthorizationDiscovered
@@ -1981,12 +2514,7 @@ func assetAuthorizationState(projectScope string, asset Asset) string {
 	if projectScopeAllowsAsset(scope, asset) {
 		return AssetAuthorizationAuthorized
 	}
-	switch NormalizeAssetSource(asset.Source) {
-	case AssetSourceScope, AssetSourceManual, AssetSourceBatch:
-		return AssetAuthorizationDiscovered
-	default:
-		return AssetAuthorizationDiscovered
-	}
+	return AssetAuthorizationDiscovered
 }
 
 func assetTestingEligible(projectScope string, asset Asset) bool {
@@ -2011,7 +2539,10 @@ func projectScopeAllowsAsset(scope string, asset Asset) bool {
 }
 
 func assetScopeTargets(asset Asset) []string {
-	values := uniqueStrings([]string{strings.TrimSpace(asset.Value), strings.TrimSpace(asset.Name)})
+	values := uniqueStrings([]string{
+		strings.TrimSpace(asset.NormalizedValue),
+		strings.TrimSpace(asset.Value),
+	})
 	if strings.EqualFold(asset.Kind, "url") {
 		if parsed, err := url.Parse(asset.Value); err == nil && parsed.Hostname() != "" {
 			values = append(values, parsed.Hostname())

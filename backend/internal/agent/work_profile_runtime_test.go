@@ -116,6 +116,59 @@ func TestMissionWorkProfileSelection(t *testing.T) {
 	}
 }
 
+func TestServiceReloadAppliesWorkProfileBudgetOverrides(t *testing.T) {
+	service, err := NewService(nil, config.Config{
+		AgentMock:           true,
+		LLMModel:            "mock-model",
+		MultiProfileEnabled: true,
+	}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	minutes := 180
+	active := 7
+	workerMinutes := 90
+	workerCalls := 500
+	sourceWorkerCalls := 800
+	if err := service.Reload(config.Config{
+		AgentMock:           true,
+		LLMModel:            "mock-model",
+		MultiProfileEnabled: true,
+		WorkProfileBudgets: map[string]config.WorkProfileBudgetConfig{
+			workprofile.WebPentest: {
+				Minutes:          &minutes,
+				ActiveHypotheses: &active,
+				WorkerMinutes:    &workerMinutes,
+				WorkerToolCalls:  &workerCalls,
+			},
+			workprofile.SourceAudit: {
+				WorkerToolCalls: &sourceWorkerCalls,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	budgets := service.WorkProfileBudgets()
+	if budgets[workprofile.WebPentest].Minutes != 180 ||
+		budgets[workprofile.WebPentest].ActiveHypotheses != 7 ||
+		budgets[workprofile.SourceAudit].WorkerToolCalls != 800 {
+		t.Fatalf("Work Profile 预算热更新失败: %+v", budgets)
+	}
+	webBudget := service.resolveWorkProfile("url", "", workprofile.WebPentest)
+	runtimeCtx := workProfileContext(context.Background(), webBudget)
+	profileID, runtimeBudget := service.runtimeBudgetForContext(runtimeCtx)
+	if profileID != workprofile.WebPentest ||
+		runtimeBudget.Minutes != 180 ||
+		runtimeBudget.ActiveHypotheses != 7 ||
+		runtimeBudget.WorkerMinutes != 90 ||
+		runtimeBudget.WorkerToolCalls != 500 {
+		t.Fatalf("Planner/Worker 运行时未读取新预算: profile=%s budget=%+v", profileID, runtimeBudget)
+	}
+	if guidance := service.plannerBudgetGuidance(runtimeCtx); !strings.Contains(guidance, "最多 7 条") {
+		t.Fatalf("Planner 预算提示未使用新活跃意图上限: %s", guidance)
+	}
+}
+
 func TestWorkProfileResourceClassSlotsAreEnforced(t *testing.T) {
 	service := &Service{
 		cfg: config.Config{AgentSubagentConcurrency: 4},

@@ -21,6 +21,7 @@ func TestProjectHypothesisPlannerWorkerFlow(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建资产失败: %v", err)
 	}
+	markProjectAssetsHTTPReadyForTest(t, service.db, "project-tools", "user-1")
 	out, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
 		"hypotheses_json": `[
 			{"asset_id":"asset-hypothesis","dimension":"SQL注入","technique":"time-based","rationale":"参数疑似拼接 SQL","expected_evidence":"稳定延时差异","priority":90},
@@ -1343,6 +1344,7 @@ func TestRepeatedAssetAccessFailuresBlockAllAssetIntents(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建资产失败: %v", err)
 	}
+	markProjectAssetsHTTPReadyForTest(t, service.db, "project-tools", "user-1")
 	out, err := invokeProjectTool(t, service, ctx, "project_plan_hypotheses", map[string]interface{}{
 		"hypotheses_json": `[
 			{"asset_id":"asset-access-block","dimension":"入口 A","technique":"http","rationale":"验证入口 A","expected_evidence":"请求结果","priority":90},

@@ -21,6 +21,12 @@ var allowedFactCategories = map[string]bool{
 
 var factDateSuffix = regexp.MustCompile(`[\(\[]?20\d{6}[\)\]]?$`)
 
+var projectFactKeyAliases = map[string]string{
+	"admin-panel":       "infra/admin-panel",
+	"note/admin-panel":  "infra/admin-panel",
+	"infra/admin-panel": "infra/admin-panel",
+}
+
 // normalizeProjectFactKey 将自由文本 key 规范为稳定的 category/slug：
 // - 统一小写与分隔符
 // - 去掉日期后缀，避免同一事实每天生成新 key
@@ -41,17 +47,11 @@ func normalizeProjectFactKey(raw string, factType string, memoryKind string) (st
 	if value == "" {
 		return "", fmt.Errorf("事实 key 不能为空")
 	}
-
-	hasCategory := strings.Contains(value, "/")
-	inferredCategory := inferFactCategory(value, factType, memoryKind)
-	explicitKind := factType == "credential" || memoryKind == "credential" ||
-		factType == "scope" || memoryKind == "scope" ||
-		factType == "constraint" || memoryKind == "constraint"
-	if !hasCategory && withoutDate == normalized && !explicitKind {
-		// 兼容历史自由 key：没有显式分类且没有日期后缀时保留原 key，
-		// 避免重命名已存在的引用；新事实仍推荐 category/slug。
-		return original, nil
+	if alias := projectFactKeyAliases[value]; alias != "" {
+		return alias, nil
 	}
+
+	inferredCategory := inferFactCategory(value, factType, memoryKind)
 
 	category := ""
 	slug := ""
@@ -95,7 +95,6 @@ func inferFactCategory(text string, factType string, memoryKind string) string {
 		strings.Contains(joined, ".net"),
 		strings.Contains(joined, ".org"),
 		strings.Contains(joined, ".cn"),
-		strings.Contains(joined, "qq.com"),
 		strings.Contains(joined, "端口"),
 		strings.Contains(joined, "资产"):
 		return "target"

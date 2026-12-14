@@ -11,6 +11,8 @@ const (
 	PlannerTodoPending    = "pending"
 	PlannerTodoInProgress = "in_progress"
 	PlannerTodoCompleted  = "completed"
+	PlannerTodoBlocked    = "blocked"
+	PlannerTodoStale      = "stale"
 )
 
 type AgentPlannerTodo struct {
@@ -32,7 +34,12 @@ func normalizePlannerTodoStatus(value string) (string, bool) {
 		return PlannerTodoInProgress, true
 	case "done", "complete":
 		return PlannerTodoCompleted, true
-	case PlannerTodoPending, PlannerTodoInProgress, PlannerTodoCompleted:
+	case "failed", "exhausted", "stopped":
+		return PlannerTodoBlocked, true
+	case "missing", "not_found":
+		return PlannerTodoStale, true
+	case PlannerTodoPending, PlannerTodoInProgress, PlannerTodoCompleted,
+		PlannerTodoBlocked, PlannerTodoStale:
 		return status, true
 	default:
 		return "", false
@@ -40,6 +47,41 @@ func normalizePlannerTodoStatus(value string) (string, bool) {
 }
 
 func (db *DB) ListAgentPlannerTodos(
+	ctx context.Context,
+	conversationID string,
+) ([]AgentPlannerTodo, error) {
+	conversationID = strings.TrimSpace(conversationID)
+	items, err := db.listAgentPlannerTodosRaw(ctx, conversationID)
+	if err != nil || len(items) == 0 {
+		return items, err
+	}
+	projectID := strings.TrimSpace(items[0].ProjectID)
+	if projectID == "" {
+		_ = db.QueryRowContext(
+			ctx,
+			`SELECT project_id FROM conversations WHERE id = ?`,
+			conversationID,
+		).Scan(&projectID)
+	}
+	if strings.TrimSpace(projectID) == "" {
+		return items, nil
+	}
+	changed, err := db.reconcileAgentPlannerTodosItems(
+		ctx,
+		conversationID,
+		items,
+		strings.TrimSpace(projectID),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if changed == 0 {
+		return items, nil
+	}
+	return db.listAgentPlannerTodosRaw(ctx, conversationID)
+}
+
+func (db *DB) listAgentPlannerTodosRaw(
 	ctx context.Context,
 	conversationID string,
 ) ([]AgentPlannerTodo, error) {
@@ -146,5 +188,101 @@ func (db *DB) ReplaceAgentPlannerTodos(
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	if _, err := db.ReconcileAgentPlannerTodos(ctx, conversationID, projectID); err != nil {
+		return nil, err
+	}
 	return db.ListAgentPlannerTodos(ctx, conversationID)
+}
+
+// ReconcileAgentPlannerTodos projects Planner todos from the current
+// Hypothesis state. Hypothesis is the source of truth; Todo is a read model.
+func (db *DB) ReconcileAgentPlannerTodos(
+	ctx context.Context,
+	conversationID string,
+	projectID string,
+) (int, error) {
+	conversationID = strings.TrimSpace(conversationID)
+	projectID = strings.TrimSpace(projectID)
+	if conversationID == "" {
+		return 0, fmt.Errorf("Planner Todo 会话不能为空")
+	}
+	items, err := db.listAgentPlannerTodosRaw(ctx, conversationID)
+	if err != nil {
+		return 0, err
+	}
+	return db.reconcileAgentPlannerTodosItems(ctx, conversationID, items, projectID)
+}
+
+func (db *DB) reconcileAgentPlannerTodosItems(
+	ctx context.Context,
+	conversationID string,
+	items []AgentPlannerTodo,
+	projectID string,
+) (int, error) {
+	changed := 0
+	for _, item := range items {
+		intentID := strings.TrimSpace(item.SourceIntentID)
+		if intentID == "" {
+			continue
+		}
+		effectiveProjectID := firstNonEmptyPlanValue(projectID, item.ProjectID)
+		if effectiveProjectID == "" {
+			continue
+		}
+		hypothesis, err := db.GetProjectTestResultByIntentID(ctx, effectiveProjectID, intentID)
+		if err != nil {
+			return changed, err
+		}
+		nextStatus := plannerTodoStatusFromHypothesis(hypothesis)
+		if nextStatus == item.Status {
+			continue
+		}
+		if _, err := db.ExecContext(
+			ctx,
+			`UPDATE agent_planner_todos
+			 SET status = ?, updated_at = ?
+			 WHERE id = ? AND conversation_id = ?`,
+			nextStatus,
+			time.Now().UTC().Unix(),
+			item.ID,
+			conversationID,
+		); err != nil {
+			return changed, err
+		}
+		changed++
+	}
+	return changed, nil
+}
+
+func plannerTodoStatusFromHypothesis(item *ProjectTestResult) string {
+	if item == nil {
+		return PlannerTodoStale
+	}
+	switch strings.ToLower(strings.TrimSpace(item.ExecutionState)) {
+	case ProjectExecutionRunning:
+		return PlannerTodoInProgress
+	case ProjectExecutionOpen, ProjectExecutionPaused:
+		return PlannerTodoPending
+	}
+	switch strings.ToLower(strings.TrimSpace(item.Status)) {
+	case "running":
+		return PlannerTodoInProgress
+	case "untested", "open", "paused", "suspicious":
+		return PlannerTodoPending
+	case "tested_clean", "confirmed":
+		return PlannerTodoCompleted
+	case "blocked", "exhausted", "stopped":
+		return PlannerTodoBlocked
+	default:
+		return PlannerTodoPending
+	}
+}
+
+func firstNonEmptyPlanValue(values ...string) string {
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }

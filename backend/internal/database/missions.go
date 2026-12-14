@@ -936,6 +936,20 @@ func (db *DB) ListPendingMissionEvents(
 	return items, rows.Err()
 }
 
+func (db *DB) CountPendingMissionEvents(
+	ctx context.Context,
+	missionID string,
+) (int, error) {
+	var count int
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM mission_events
+		 WHERE mission_id = ? AND processed_at = 0`,
+		strings.TrimSpace(missionID),
+	).Scan(&count)
+	return count, err
+}
+
 func (db *DB) MarkMissionEventsProcessed(
 	ctx context.Context,
 	missionID string,

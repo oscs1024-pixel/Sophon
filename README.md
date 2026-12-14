@@ -344,6 +344,12 @@ Sophon 仅允许用于本公司、本组织拥有或明确控制的系统，以�
 
 ## 更新记录
 
+- 20261214:
+  - 优化资产展示，补充 IP、端口、域名、URL、Title、指纹、响应长度、截图、来源和状态等信息，支持列宽调整并修复截图与项目列重叠
+  - 优化资产评分和代表性资产选择，完善 HTTP/HTTPS 页面去重，减少重复资产进入测试队列
+  - 优化资产探测流程，新资产自动进入 HTTP 探测，完善状态码、Title、指纹、响应长度和截图结果回写
+  - 优化 Agent 调度，统一 Planner 唤醒、资产优先级和 Worker 领取逻辑，优先处理高分可测资产
+  - 优化 Planner/Worker 执行连续性，减少重复读取和无进展循环，并在任务状态变化后及时唤醒后续规划
 - 20261204:
   - 新增长期 Mission 自主推进功能，支持项目级生命周期、事件驱动、暂停恢复、取消和确定性完成校验
   - 新增 Mission 状态面板与事件查询接口，展示执行状态、等待原因和完成阻塞项
@@ -723,6 +729,12 @@ This statement is not legal advice and does not replace a formal authorization d
 
 ## Changelog
 
+- 20261214:
+  - Improved asset presentation with IP, port, domain, URL, title, fingerprint, response length, screenshot, source, and status details, including resizable columns and corrected screenshot/project column overlap.
+  - Improved asset scoring and representative asset selection, and refined HTTP/HTTPS page deduplication to keep duplicate assets out of the testing queue.
+  - Improved automatic HTTP probing for newly discovered assets, with better write-back for status codes, titles, fingerprints, response lengths, and screenshots.
+  - Improved Agent scheduling by unifying Planner wake-up, asset priority, and Worker claim behavior so high-priority testable assets are processed first.
+  - Improved Planner/Worker execution continuity by reducing repeated reads and no-progress loops and waking follow-up planning when task state changes.
 - 20261204:
   - Added long-running autonomous Mission execution with project-level lifecycle, event-driven progress, pause/resume/cancel, and deterministic completion checks.
   - Added a Mission status panel and event query API for lifecycle state, waiting reasons, and completion blockers.

@@ -389,6 +389,207 @@ func TestProjectIntentGraphScopeValidation(t *testing.T) {
 	}
 }
 
+func TestProjectHypothesisDependenciesSupportProjectAndCrossAssetScope(t *testing.T) {
+	db, projectID := openPlanningTestDB(t)
+	now := time.Now().UTC()
+	for _, asset := range []Asset{
+		{
+			ID: "asset-dag-a", ProjectID: projectID, OwnerUserID: "user-1",
+			Name: "a", Kind: "source", Value: "/workspace/a",
+			Status: "active", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "asset-dag-b", ProjectID: projectID, OwnerUserID: "user-1",
+			Name: "b", Kind: "source", Value: "/workspace/b",
+			Status: "active", CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := db.CreateAsset(t.Context(), asset); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create := func(assetID, id string, requires, produces []string) error {
+		_, err := db.CreateProjectIntentWithHypothesis(
+			t.Context(),
+			GraphNode{
+				ID: "intent-" + id, ProjectID: projectID, Kind: "intent",
+				Title: id, Status: "open", AssetID: assetID,
+				CreatedAt: now, UpdatedAt: now,
+			},
+			nil,
+			ProjectTestResult{
+				ID: id, ProjectID: projectID, AssetID: assetID,
+				Dimension: id, Technique: "test", Status: "untested",
+				ExecutionState: ProjectExecutionOpen,
+				Requires:       requires,
+				Produces:       produces,
+				CreatedAt:      now, UpdatedAt: now,
+			},
+		)
+		return err
+	}
+	if err := create("asset-dag-b", "producer-asset-b", nil, []string{"infra/inventory"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := create(
+		"asset-dag-a",
+		"consumer-asset-a",
+		[]string{"asset:asset-dag-b:infra/inventory"},
+		[]string{"chain/cross-asset"},
+	); err != nil {
+		t.Fatalf("跨资产依赖应允许: %v", err)
+	}
+	if err := create(
+		"asset-dag-a",
+		"project-producer",
+		nil,
+		[]string{"project:infra/shared-context"},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := create(
+		"asset-dag-b",
+		"project-consumer",
+		[]string{"project:infra/shared-context"},
+		nil,
+	); err != nil {
+		t.Fatalf("项目级依赖应允许: %v", err)
+	}
+	if err := create(
+		"asset-dag-a",
+		"invalid-cross-producer",
+		nil,
+		[]string{"asset:asset-dag-b:infra/foreign"},
+	); !errors.Is(err, ErrProjectHypothesisDependency) {
+		t.Fatalf("任务不得代其他资产声明 produces: %v", err)
+	}
+}
+
+func TestClaimProjectHypothesisRespectsStructuredCrossAssetDependency(t *testing.T) {
+	db, projectID := openPlanningTestDB(t)
+	now := time.Now().UTC()
+	for _, asset := range []Asset{
+		{
+			ID: "asset-claim-a", ProjectID: projectID, OwnerUserID: "user-1",
+			Name: "a", Kind: "source", Value: "/workspace/a",
+			Status: "active", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "asset-claim-b", ProjectID: projectID, OwnerUserID: "user-1",
+			Name: "b", Kind: "source", Value: "/workspace/b",
+			Status: "active", CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := db.CreateAsset(t.Context(), asset); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.UpsertProjectFact(t.Context(), ProjectFact{
+		ID: "fact-cross-claim", ProjectID: projectID, AssetID: "asset-claim-b",
+		FactType: "general", Key: "infra/inventory",
+		Summary: "inventory", Body: "inventory body", Evidence: "inventory evidence",
+		Confidence: 90, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.UpsertProjectTestResult(t.Context(), ProjectTestResult{
+		ID: "claim-producer", ProjectID: projectID, AssetID: "asset-claim-b",
+		Dimension: "producer", Technique: "test", Status: "done",
+		ExecutionState: ProjectExecutionDone, Produces: []string{"infra/inventory"},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CreateProjectIntentWithHypothesis(
+		t.Context(),
+		GraphNode{
+			ID: "intent-claim-consumer", ProjectID: projectID, Kind: "intent",
+			Title: "consumer", Status: "open", AssetID: "asset-claim-a",
+			CreatedAt: now, UpdatedAt: now,
+		},
+		nil,
+		ProjectTestResult{
+			ID: "claim-consumer", ProjectID: projectID, AssetID: "asset-claim-a",
+			Dimension: "consumer", Technique: "test", Status: "untested",
+			ExecutionState: ProjectExecutionOpen, Priority: 90,
+			Requires:  []string{"asset:asset-claim-b:infra/inventory"},
+			CreatedAt: now, UpdatedAt: now,
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := db.ClaimNextProjectHypothesis(t.Context(), projectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed == nil || claimed.ID != "claim-consumer" {
+		t.Fatalf("跨资产依赖满足后应可领取，实际 %+v", claimed)
+	}
+}
+
+func TestInvalidCrossAssetFactReblocksDependentHypothesis(t *testing.T) {
+	db, projectID := openPlanningTestDB(t)
+	now := time.Now().UTC()
+	for _, asset := range []Asset{
+		{
+			ID: "asset-reblock-a", ProjectID: projectID, OwnerUserID: "user-1",
+			Name: "a", Kind: "source", Value: "/workspace/a",
+			Status: "active", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "asset-reblock-b", ProjectID: projectID, OwnerUserID: "user-1",
+			Name: "b", Kind: "source", Value: "/workspace/b",
+			Status: "active", CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := db.CreateAsset(t.Context(), asset); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.UpsertProjectTestResult(t.Context(), ProjectTestResult{
+		ID: "reblock-producer", ProjectID: projectID, AssetID: "asset-reblock-b",
+		Dimension: "producer", Technique: "test", Status: "done",
+		ExecutionState: ProjectExecutionDone, Produces: []string{"infra/inventory"},
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CreateProjectIntentWithHypothesis(
+		t.Context(),
+		GraphNode{
+			ID: "intent-reblock-consumer", ProjectID: projectID, Kind: "intent",
+			Title: "consumer", Status: "open", AssetID: "asset-reblock-a",
+			CreatedAt: now, UpdatedAt: now,
+		},
+		nil,
+		ProjectTestResult{
+			ID: "reblock-consumer", ProjectID: projectID, AssetID: "asset-reblock-a",
+			Dimension: "consumer", Technique: "test", Status: "untested",
+			ExecutionState: ProjectExecutionOpen,
+			Requires:       []string{"asset:asset-reblock-b:infra/inventory"},
+			CreatedAt:      now, UpdatedAt: now,
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ReblockProjectHypothesesForInvalidDependency(
+		t.Context(),
+		projectID,
+		"asset-reblock-b",
+		"infra/inventory",
+	); err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := db.GetProjectTestResultByID(t.Context(), projectID, "reblock-consumer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if consumer.Status != "blocked" ||
+		!strings.HasPrefix(consumer.StateReason, "dependency_reevaluation:") {
+		t.Fatalf("跨资产依赖应被重新阻断: %+v", consumer)
+	}
+}
+
 func dependencyTestKeys(value string) []string {
 	if value == "" {
 		return nil

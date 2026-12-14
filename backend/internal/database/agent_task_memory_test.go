@@ -143,3 +143,70 @@ func TestAgentTaskMemoryVersionsFiltersAndCascade(t *testing.T) {
 		t.Fatalf("删除项目后任务记忆仍有 %d 条", remaining)
 	}
 }
+
+func TestDeleteAgentTaskMemoryTaskRemovesAllRecordsForTaskKey(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "agent-task-memory-delete-task.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	project := Project{
+		ID: "project-task-memory-delete", OwnerUserID: "user-1", Name: "任务记忆清理",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}
+	if err := db.CreateProject(ctx, project); err != nil {
+		t.Fatal(err)
+	}
+	base := AgentTaskMemory{
+		ProjectID: project.ID, OwnerUserID: project.OwnerUserID,
+		TaskType: AgentTaskTypeWorker, AgentRole: "worker",
+		TaskKey: "worker:hypothesis-cleanup", Status: AgentTaskStatusActive,
+		PayloadJSON: `{"objective":"完成测试","completed":[],"evidence":[],` +
+			`"decisions":[],"blockers":[],"nextSteps":[]}`,
+	}
+	for _, recordType := range []string{
+		AgentTaskRecordPlan,
+		AgentTaskRecordCheckpoint,
+		AgentTaskRecordFinal,
+	} {
+		item := base
+		item.RecordType = recordType
+		item.Summary = recordType
+		if recordType == AgentTaskRecordFinal {
+			item.Status = AgentTaskStatusCompleted
+		}
+		if _, err := db.AppendAgentTaskMemory(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := base
+	other.TaskKey = "worker:hypothesis-keep"
+	other.RecordType = AgentTaskRecordPlan
+	other.Summary = "保留任务"
+	if _, err := db.AppendAgentTaskMemory(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := db.DeleteAgentTaskMemoryTask(
+		ctx,
+		project.OwnerUserID,
+		project.ID,
+		base.TaskKey,
+	)
+	if err != nil || deleted != 3 {
+		t.Fatalf("任务记忆删除数量错误: deleted=%d err=%v", deleted, err)
+	}
+	var remaining int
+	if err := db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM agent_task_memory WHERE project_id = ? AND task_key = ?`,
+		project.ID,
+		other.TaskKey,
+	).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 1 {
+		t.Fatalf("不应删除其他任务记忆: remaining=%d", remaining)
+	}
+}

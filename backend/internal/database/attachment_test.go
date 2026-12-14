@@ -34,6 +34,14 @@ func TestAttachmentLinkAndCascadeOnMessageDelete(t *testing.T) {
 	if err != nil || pending != 1 {
 		t.Fatalf("待发送附件应为 1: %d, err=%v", pending, err)
 	}
+	scoped, err := db.CountUnlinkedAttachmentsByIDs(ctx, "conv-attach", []string{"att-1"})
+	if err != nil || scoped != 1 {
+		t.Fatalf("当前会话附件校验失败: %d, err=%v", scoped, err)
+	}
+	scoped, err = db.CountUnlinkedAttachmentsByIDs(ctx, "conv-other", []string{"att-1"})
+	if err != nil || scoped != 0 {
+		t.Fatalf("跨会话附件不应通过校验: %d, err=%v", scoped, err)
+	}
 	linked, err := db.LinkAttachments(ctx, "conv-attach", "msg-attach", []string{"att-1"})
 	if err != nil || linked != 1 {
 		t.Fatalf("附件关联失败: %d, err=%v", linked, err)

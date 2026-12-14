@@ -214,6 +214,10 @@ func (decision PlanningDecision) Validate() error {
 			return fmt.Errorf("complete 必须提供已证明的 met_goals")
 		}
 	}
+	if decision.Disposition != DispositionComplete &&
+		len(decision.GoalAssessment.MetGoals) > 0 {
+		return fmt.Errorf("只有 complete 决策可以填写 goal_assessment.met_goals")
+	}
 	if err := validateGoalAssessment(decision.GoalAssessment); err != nil {
 		return err
 	}

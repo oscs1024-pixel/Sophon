@@ -33,6 +33,9 @@ type Config struct {
 	LLMAPIKey                  string
 	LLMAPIKeys                 []string
 	LLMModel                   string
+	MainModel                  string
+	PlannerModel               string
+	WorkerModel                string
 	LLMAllowPrivateNetwork     bool
 	LLMTimeoutSeconds          int
 	AgentMock                  bool
@@ -51,6 +54,8 @@ type Config struct {
 	AgentMaxDurationSeconds    int
 	AgentMaxConcurrentSessions int
 	AgentSubagentConcurrency   int
+	AgentActiveAssetWindow     int
+	WorkProfileBudgets         map[string]WorkProfileBudgetConfig
 	AgentSubagentMaxToolCalls  int
 	AgentSubagentMaxDuration   int
 	AgentSubagentMaxCPUSeconds int
@@ -71,6 +76,14 @@ type Config struct {
 	ConfigPath                 string
 	Storage                    StorageConfig
 	Observability              ObservabilityConfig
+}
+
+type WorkProfileBudgetConfig struct {
+	Minutes          *int
+	Hypotheses       *int
+	ActiveHypotheses *int
+	WorkerMinutes    *int
+	WorkerToolCalls  *int
 }
 
 type fileConfig struct {
@@ -120,23 +133,33 @@ type authSection struct {
 }
 
 type agentSection struct {
-	Mock                   *bool      `yaml:"mock"`
-	ContextMaxChars        *int       `yaml:"context_max_chars"`
-	ContextMaxTokens       *int       `yaml:"context_max_tokens"`
-	MaxTurnTokens          *int       `yaml:"max_turn_tokens"`
-	MaxIterations          *int       `yaml:"max_iterations"`
-	MaxToolCalls           *int       `yaml:"max_tool_calls"`
-	MaxHypotheses          *int       `yaml:"max_hypotheses"`
-	MaxDurationSeconds     *int       `yaml:"max_duration_seconds"`
-	MaxConcurrentSessions  *int       `yaml:"max_concurrent_sessions"`
-	SubagentMaxConcurrency *int       `yaml:"subagent_max_concurrency"`
-	SubagentMaxToolCalls   *int       `yaml:"subagent_max_tool_calls"`
-	SubagentMaxDuration    *int       `yaml:"subagent_max_duration_seconds"`
-	SubagentMaxCPUSeconds  *int       `yaml:"subagent_max_cpu_seconds"`
-	SubagentMaxProcesses   *int       `yaml:"subagent_max_processes"`
-	MultiProfileEnabled    *bool      `yaml:"multi_profile_enabled"`
-	ArtifactIngestEnabled  *bool      `yaml:"artifact_ingest_enabled"`
-	LLM                    llmSection `yaml:"llm"`
+	Mock                   *bool                               `yaml:"mock"`
+	ContextMaxChars        *int                                `yaml:"context_max_chars"`
+	ContextMaxTokens       *int                                `yaml:"context_max_tokens"`
+	MaxTurnTokens          *int                                `yaml:"max_turn_tokens"`
+	MaxIterations          *int                                `yaml:"max_iterations"`
+	MaxToolCalls           *int                                `yaml:"max_tool_calls"`
+	MaxHypotheses          *int                                `yaml:"max_hypotheses"`
+	MaxDurationSeconds     *int                                `yaml:"max_duration_seconds"`
+	MaxConcurrentSessions  *int                                `yaml:"max_concurrent_sessions"`
+	SubagentMaxConcurrency *int                                `yaml:"subagent_max_concurrency"`
+	ActiveAssetWindow      *int                                `yaml:"active_asset_window"`
+	WorkProfileBudgets     map[string]workProfileBudgetSection `yaml:"work_profile_budgets"`
+	SubagentMaxToolCalls   *int                                `yaml:"subagent_max_tool_calls"`
+	SubagentMaxDuration    *int                                `yaml:"subagent_max_duration_seconds"`
+	SubagentMaxCPUSeconds  *int                                `yaml:"subagent_max_cpu_seconds"`
+	SubagentMaxProcesses   *int                                `yaml:"subagent_max_processes"`
+	MultiProfileEnabled    *bool                               `yaml:"multi_profile_enabled"`
+	ArtifactIngestEnabled  *bool                               `yaml:"artifact_ingest_enabled"`
+	LLM                    llmSection                          `yaml:"llm"`
+}
+
+type workProfileBudgetSection struct {
+	Minutes          *int `yaml:"minutes"`
+	Hypotheses       *int `yaml:"hypotheses"`
+	ActiveHypotheses *int `yaml:"active_hypotheses"`
+	WorkerMinutes    *int `yaml:"worker_minutes"`
+	WorkerToolCalls  *int `yaml:"worker_tool_calls"`
 }
 
 type llmSection struct {
@@ -145,6 +168,9 @@ type llmSection struct {
 	APIKey              *string  `yaml:"api_key"`
 	APIKeys             []string `yaml:"api_keys"`
 	Model               *string  `yaml:"model"`
+	MainModel           *string  `yaml:"main_model"`
+	PlannerModel        *string  `yaml:"planner_model"`
+	WorkerModel         *string  `yaml:"worker_model"`
 	AllowPrivateNetwork *bool    `yaml:"allow_private_network"`
 	TimeoutSeconds      *int     `yaml:"timeout_seconds"`
 }
@@ -242,6 +268,7 @@ func Load() (Config, error) {
 	}
 	dataDir := pickString("SOPHON_DATA_DIR", file.Server.DataDir, "./data")
 	llmAPIKeys := resolveLLMAPIKeys(file.Agent.LLM.APIKeys, file.Agent.LLM.APIKey)
+	defaultModel := pickString("SOPHON_LLM_MODEL", file.Agent.LLM.Model, "deepseek-chat")
 	cfg := Config{
 		Host:                       pickString("SOPHON_HOST", file.Server.Host, "127.0.0.1"),
 		Port:                       pickInt("SOPHON_PORT", file.Server.Port, 18080),
@@ -255,7 +282,10 @@ func Load() (Config, error) {
 		LLMProvider:                normalizeLLMProvider(pickString("SOPHON_LLM_PROVIDER", file.Agent.LLM.Provider, "openai_compatible")),
 		LLMAPIKey:                  firstLLMAPIKey(llmAPIKeys),
 		LLMAPIKeys:                 llmAPIKeys,
-		LLMModel:                   pickString("SOPHON_LLM_MODEL", file.Agent.LLM.Model, "deepseek-chat"),
+		LLMModel:                   defaultModel,
+		MainModel:                  pickOptionalString("SOPHON_LLM_MAIN_MODEL", file.Agent.LLM.MainModel),
+		PlannerModel:               pickOptionalString("SOPHON_LLM_PLANNER_MODEL", file.Agent.LLM.PlannerModel),
+		WorkerModel:                pickOptionalString("SOPHON_LLM_WORKER_MODEL", file.Agent.LLM.WorkerModel),
 		LLMAllowPrivateNetwork:     pickBool("SOPHON_LLM_ALLOW_PRIVATE_NETWORK", file.Agent.LLM.AllowPrivateNetwork, false),
 		LLMTimeoutSeconds:          pickInt("SOPHON_LLM_TIMEOUT_SECONDS", file.Agent.LLM.TimeoutSeconds, 120),
 		AgentMock:                  pickBool("SOPHON_AGENT_MOCK", file.Agent.Mock, true),
@@ -274,6 +304,8 @@ func Load() (Config, error) {
 		AgentMaxDurationSeconds:    pickIntAllowZero("SOPHON_AGENT_MAX_DURATION_SECONDS", file.Agent.MaxDurationSeconds, 0),
 		AgentMaxConcurrentSessions: normalizeAgentMaxConcurrentSessions(pickInt("SOPHON_AGENT_MAX_CONCURRENT_SESSIONS", file.Agent.MaxConcurrentSessions, 5)),
 		AgentSubagentConcurrency:   normalizeSubagentMaxConcurrency(pickInt("SOPHON_AGENT_SUBAGENT_MAX_CONCURRENCY", file.Agent.SubagentMaxConcurrency, 3)),
+		AgentActiveAssetWindow:     normalizeActiveAssetWindow(pickIntAllowZero("SOPHON_AGENT_ACTIVE_ASSET_WINDOW", file.Agent.ActiveAssetWindow, 0)),
+		WorkProfileBudgets:         normalizeWorkProfileBudgets(file.Agent.WorkProfileBudgets),
 		AgentSubagentMaxToolCalls:  normalizeSubagentMaxToolCalls(pickIntAllowZero("SOPHON_AGENT_SUBAGENT_MAX_TOOL_CALLS", file.Agent.SubagentMaxToolCalls, 80)),
 		AgentSubagentMaxDuration:   normalizeSubagentMaxDuration(pickInt("SOPHON_AGENT_SUBAGENT_MAX_DURATION_SECONDS", file.Agent.SubagentMaxDuration, 1800)),
 		AgentSubagentMaxCPUSeconds: normalizeSubagentMaxCPUSeconds(pickInt("SOPHON_AGENT_SUBAGENT_MAX_CPU_SECONDS", file.Agent.SubagentMaxCPUSeconds, 900)),
@@ -480,6 +512,16 @@ func pickString(envKey string, value *string, fallback string) string {
 	return fallback
 }
 
+func pickOptionalString(envKey string, value *string) string {
+	if env := strings.TrimSpace(os.Getenv(envKey)); env != "" {
+		return env
+	}
+	if value != nil {
+		return strings.TrimSpace(*value)
+	}
+	return ""
+}
+
 func pickInt(envKey string, value *int, fallback int) int {
 	if raw := strings.TrimSpace(os.Getenv(envKey)); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 && parsed <= maxConfigValueLimit {
@@ -637,6 +679,39 @@ func normalizeSubagentMaxConcurrency(value int) int {
 		return 16
 	}
 	return value
+}
+
+func normalizeActiveAssetWindow(value int) int {
+	if value <= 0 {
+		return 0
+	}
+	if value > maxConfigValueLimit {
+		return maxConfigValueLimit
+	}
+	return value
+}
+
+func normalizeWorkProfileBudgets(
+	values map[string]workProfileBudgetSection,
+) map[string]WorkProfileBudgetConfig {
+	if len(values) == 0 {
+		return nil
+	}
+	result := make(map[string]WorkProfileBudgetConfig, len(values))
+	for id, value := range values {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if id == "" {
+			continue
+		}
+		result[id] = WorkProfileBudgetConfig{
+			Minutes:          value.Minutes,
+			Hypotheses:       value.Hypotheses,
+			ActiveHypotheses: value.ActiveHypotheses,
+			WorkerMinutes:    value.WorkerMinutes,
+			WorkerToolCalls:  value.WorkerToolCalls,
+		}
+	}
+	return result
 }
 
 func normalizeSubagentMaxToolCalls(value int) int {

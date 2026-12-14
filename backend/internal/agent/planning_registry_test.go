@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -8,7 +9,7 @@ import (
 	"sophon/internal/planning"
 )
 
-func TestPlanningRegistryRegistersDirectionsWithDependencyAndIdempotency(t *testing.T) {
+func TestPlanningRegistryRegistersSingleWebDirectionIdempotently(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
 	now := time.Now().UTC()
 	assetID := "asset-planning-registry"
@@ -34,7 +35,7 @@ func TestPlanningRegistryRegistersDirectionsWithDependencyAndIdempotency(t *test
 	decision := planning.PlanningDecision{
 		SchemaVersion: planning.CurrentSchemaVersion,
 		Disposition:   planning.DispositionDeepen,
-		Reasoning:     "two-stage runtime chain",
+		Reasoning:     "single next web test step",
 		CandidateDirections: []planning.CandidateDirection{
 			{
 				LocalKey:         "probe",
@@ -46,27 +47,6 @@ func TestPlanningRegistryRegistersDirectionsWithDependencyAndIdempotency(t *test
 				StopCondition:    "the endpoint requires authentication",
 				Priority:         90,
 				Required:         true,
-			},
-			{
-				LocalKey:         "deepen",
-				AssetID:          assetID,
-				Objective:        "read management records",
-				WhyNow:           "the anonymous probe may expose a data path",
-				ExpectedEvidence: []string{"management record"},
-				SuccessCondition: "records are returned",
-				StopCondition:    "access is denied",
-				Prerequisites: []planning.Prerequisite{
-					{Kind: planning.PrerequisiteDirection, Ref: "probe"},
-				},
-				TestSurface: &planning.TestSurface{
-					Endpoint:      "https://registry.example/api/records",
-					Method:        "GET",
-					AuthContext:   "anonymous",
-					TestCase:      "single",
-					TestDimension: "unauthorized_data_access",
-				},
-				Priority: 80,
-				Required: false,
 			},
 		},
 	}
@@ -85,46 +65,13 @@ func TestPlanningRegistryRegistersDirectionsWithDependencyAndIdempotency(t *test
 		t.Fatal(err)
 	}
 	if result.Status != planning.RegistrationAccepted ||
-		len(result.DirectionResults) != 2 ||
-		result.DirectionResults[0].Status != planning.RegistrationAccepted ||
-		result.DirectionResults[1].Status != planning.RegistrationAccepted {
-		t.Fatalf("Registry 两阶段注册结果错误: %+v", result)
+		len(result.DirectionResults) != 1 ||
+		result.DirectionResults[0].Status != planning.RegistrationAccepted {
+		t.Fatalf("Registry 单步注册结果错误: %+v", result)
 	}
 	items, err := service.db.ListProjectTestResultsByAsset(ctx, "project-tools", assetID, 20)
-	if err != nil || len(items) != 2 {
+	if err != nil || len(items) != 1 {
 		t.Fatalf("Registry 写入 Hypothesis 数量错误: %+v err=%v", items, err)
-	}
-	byDimension := make(map[string]database.ProjectTestResult, len(items))
-	for _, item := range items {
-		byDimension[item.Dimension] = item
-	}
-	producer := byDimension["probe anonymous management API"]
-	consumer := byDimension["read management records"]
-	if producer.Status != "untested" ||
-		consumer.Status != "blocked" ||
-		len(consumer.Requires) != 1 ||
-		len(producer.Produces) != 1 ||
-		consumer.Requires[0] != producer.Produces[0] {
-		t.Fatalf("Registry 依赖状态错误: producer=%+v consumer=%+v", producer, consumer)
-	}
-	if consumer.Required {
-		t.Fatalf("显式 required=false 不应被数据库改为 true: %+v", consumer)
-	}
-	edges, err := service.db.ListProjectGraphEdges(ctx, "project-tools")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dependsOnFound := false
-	for _, edge := range edges {
-		if edge.Rel == "depends_on" &&
-			edge.SrcID == producer.IntentID &&
-			edge.DstID == consumer.IntentID {
-			dependsOnFound = true
-			break
-		}
-	}
-	if !dependsOnFound {
-		t.Fatalf("缺少 direction depends_on 边: %+v", edges)
 	}
 
 	secondLease, err := service.db.AcquirePlanningLease(
@@ -161,8 +108,67 @@ func TestPlanningRegistryRegistersDirectionsWithDependencyAndIdempotency(t *test
 		}
 	}
 	after, err := service.db.ListProjectTestResultsByAsset(ctx, "project-tools", assetID, 20)
-	if err != nil || len(after) != 2 {
+	if err != nil || len(after) != 1 {
 		t.Fatalf("重复提交不应创建新 Hypothesis: count=%d err=%v", len(after), err)
+	}
+}
+
+func TestPlanningRegistryRejectsMultipleWebDirections(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	assetID := "asset-planning-multi-web"
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: assetID, ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "multi-web", Kind: "url", Value: "https://multi.example/",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	scope := database.PlanningAssetScope(assetID)
+	lease, err := service.db.AcquirePlanningLease(
+		ctx,
+		"project-tools",
+		scope,
+		"planner-multi-web",
+		time.Minute,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewPlanningRegistry(service).SubmitDecision(ctx, planning.DecisionRequest{
+		UserID: "user-1", ConversationID: "conv-tools",
+		Scope: planning.Scope{
+			Kind: planning.ScopeAsset, ProjectID: "project-tools", AssetID: assetID,
+		},
+		Decision: planning.PlanningDecision{
+			SchemaVersion: planning.CurrentSchemaVersion,
+			Disposition:   planning.DispositionExplore,
+			Reasoning:     "two independent web directions",
+			CandidateDirections: []planning.CandidateDirection{
+				{
+					LocalKey: "mapping", AssetID: assetID,
+					Objective: "map endpoints", WhyNow: "shared bundle is present",
+					ExpectedEvidence: []string{"endpoint inventory"},
+					SuccessCondition: "inventory recorded",
+					StopCondition:    "mapping is blocked",
+					Priority:         90,
+				},
+				{
+					LocalKey: "injection", AssetID: assetID,
+					Objective: "test parameter injection", WhyNow: "parameter is known",
+					ExpectedEvidence: []string{"response differential"},
+					SuccessCondition: "injection is demonstrated",
+					StopCondition:    "responses are identical",
+					Priority:         80,
+				},
+			},
+		},
+		Control: planning.RegistryControl{
+			LeaseOwner: "planner-multi-web", ScopeKey: scope, ExpectedVersion: lease.Version,
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "只能提交 1 个 candidate_direction") {
+		t.Fatalf("Web 多方向应被明确拒绝: %v", err)
 	}
 }
 

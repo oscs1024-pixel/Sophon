@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
@@ -19,6 +20,8 @@ type plannerTriggerSummary struct {
 	OccurredAt time.Time
 }
 
+const plannerTriggerEventPrefix = "planner.trigger."
+
 func (s *Service) emitAgentTrigger(
 	ctx context.Context,
 	kind string,
@@ -33,17 +36,214 @@ func (s *Service) emitAgentTrigger(
 	if conversationID == "" {
 		return
 	}
-	_, _ = s.db.EnqueueAgentTrigger(ctx, database.AgentTrigger{
+	if _, err := s.db.EnqueueAgentTrigger(ctx, database.AgentTrigger{
 		ConversationID: conversationID,
 		ProjectID:      execctx.ProjectID(ctx),
 		Kind:           kind,
 		IntentID:       intentID,
 		Payload:        payload,
 		DedupeKey:      dedupeKey,
-	})
+	}); err != nil {
+		logAgentTriggerError("写入兼容 Trigger 失败", err)
+		return
+	}
+	if err := s.bridgeLegacyAgentTriggers(ctx); err != nil {
+		logAgentTriggerError("桥接兼容 Trigger 到 MissionEvent 失败", err)
+	}
 	if handle := s.orchestrationFor(conversationID); handle != nil {
 		handle.signalPlanner()
 	}
+}
+
+func (s *Service) bridgeLegacyAgentTriggers(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	conversationID := strings.TrimSpace(execctx.ConversationID(ctx))
+	if conversationID == "" {
+		return nil
+	}
+	bridgeCtx := ctx
+	if strings.TrimSpace(execctx.ProjectID(bridgeCtx)) == "" {
+		userID := strings.TrimSpace(execctx.UserID(bridgeCtx))
+		if userID != "" {
+			conversation, conversationErr := s.db.GetConversation(bridgeCtx, conversationID, userID)
+			if conversationErr != nil {
+				return conversationErr
+			}
+			if conversation != nil && strings.TrimSpace(conversation.ProjectID) != "" {
+				bridgeCtx = execctx.WithProjectID(bridgeCtx, conversation.ProjectID)
+			}
+		}
+	}
+	triggers, err := s.db.DrainPendingAgentTriggers(bridgeCtx, conversationID, 500)
+	if err != nil {
+		return err
+	}
+	if len(triggers) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(triggers))
+	processedIDs := make([]string, 0, len(triggers))
+	for _, trigger := range triggers {
+		ids = append(ids, trigger.ID)
+		event, bridgeErr := s.recordPlannerTriggerMissionEvent(bridgeCtx, trigger)
+		if bridgeErr != nil {
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(bridgeCtx), 3*time.Second)
+			_ = s.db.ReleaseAgentTriggers(releaseCtx, ids)
+			cancel()
+			return bridgeErr
+		}
+		if event != nil && !event.ProcessedAt.IsZero() {
+			processedIDs = append(processedIDs, trigger.ID)
+		}
+	}
+	if len(processedIDs) > 0 {
+		completeCtx, cancel := context.WithTimeout(context.WithoutCancel(bridgeCtx), 3*time.Second)
+		defer cancel()
+		if err := s.db.CompleteAgentTriggers(completeCtx, processedIDs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) recordPlannerTriggerMissionEvent(
+	ctx context.Context,
+	trigger database.AgentTrigger,
+) (*database.MissionEvent, error) {
+	kind, ok := database.NormalizeAgentTriggerKind(trigger.Kind)
+	if !ok {
+		return nil, fmt.Errorf("Trigger 类型不合法")
+	}
+	dedupeKey := strings.TrimSpace(trigger.DedupeKey)
+	if dedupeKey == "" {
+		dedupeKey = trigger.ID
+	}
+	projectID := strings.TrimSpace(execctx.ProjectID(ctx))
+	if projectID == "" {
+		projectID = strings.TrimSpace(trigger.ProjectID)
+	}
+	payload := map[string]interface{}{
+		"conversationId": trigger.ConversationID,
+		"projectId":      projectID,
+		"triggerId":      trigger.ID,
+		"triggerKind":    kind,
+		"intentId":       trigger.IntentID,
+		"dedupeKey":      trigger.DedupeKey,
+		"triggerPayload": plannerTriggerPayload(trigger.Payload),
+	}
+	return s.recordMissionEvent(
+		ctx,
+		plannerTriggerEventPrefix+kind,
+		"agent_trigger",
+		trigger.ID,
+		payload,
+		"agent-trigger:"+dedupeKey,
+	)
+}
+
+func plannerTriggerPayload(payload map[string]interface{}) map[string]interface{} {
+	result := map[string]interface{}{}
+	for _, key := range []string{"summary", "reason", "goals", "hints"} {
+		value, ok := payload[key]
+		if !ok || value == nil {
+			continue
+		}
+		switch key {
+		case "goals", "hints":
+			if items := stringSliceValue(value); len(items) > 0 {
+				if len(items) > 20 {
+					items = items[:20]
+				}
+				for index := range items {
+					items[index] = truncateProjectText(items[index], 1000)
+				}
+				result[key] = items
+			}
+		default:
+			if text := strings.TrimSpace(fmt.Sprint(value)); text != "" {
+				result[key] = truncateProjectText(text, 4000)
+			}
+		}
+	}
+	return result
+}
+
+func plannerTriggersFromMissionEvents(items []database.MissionEvent) []database.AgentTrigger {
+	triggers := make([]database.AgentTrigger, 0)
+	for _, event := range items {
+		if !strings.HasPrefix(event.Kind, plannerTriggerEventPrefix) {
+			continue
+		}
+		kind, ok := database.NormalizeAgentTriggerKind(
+			stringPayloadValue(event.Payload, "triggerKind"),
+		)
+		if !ok {
+			kind, ok = database.NormalizeAgentTriggerKind(
+				strings.TrimPrefix(event.Kind, plannerTriggerEventPrefix),
+			)
+		}
+		if !ok {
+			continue
+		}
+		triggerPayload := map[string]interface{}{}
+		if value, ok := event.Payload["triggerPayload"].(map[string]interface{}); ok {
+			triggerPayload = value
+		}
+		trigger := database.AgentTrigger{
+			ID:             stringPayloadValue(event.Payload, "triggerId"),
+			ConversationID: stringPayloadValue(event.Payload, "conversationId"),
+			ProjectID:      stringPayloadValue(event.Payload, "projectId"),
+			Kind:           kind,
+			IntentID:       stringPayloadValue(event.Payload, "intentId"),
+			Payload:        triggerPayload,
+			DedupeKey:      stringPayloadValue(event.Payload, "dedupeKey"),
+			Status:         database.AgentTriggerProcessing,
+			CreatedAt:      event.CreatedAt,
+		}
+		triggers = append(triggers, trigger)
+	}
+	return triggers
+}
+
+func plannerDomainMissionEvents(items []database.MissionEvent) []database.MissionEvent {
+	filtered := make([]database.MissionEvent, 0, len(items))
+	for _, event := range items {
+		if strings.HasPrefix(event.Kind, plannerTriggerEventPrefix) {
+			continue
+		}
+		filtered = append(filtered, event)
+	}
+	return filtered
+}
+
+func plannerTriggerIDs(items []database.AgentTrigger) []string {
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		if id := strings.TrimSpace(item.ID); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func stringPayloadValue(payload map[string]interface{}, key string) string {
+	if payload == nil {
+		return ""
+	}
+	value, ok := payload[key]
+	if !ok || value == nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(value))
+}
+
+func logAgentTriggerError(message string, err error) {
+	if err == nil {
+		return
+	}
+	log.Printf("agent trigger bridge: %s: %v", message, err)
 }
 
 func (s *Service) emitWorkerTerminalTrigger(

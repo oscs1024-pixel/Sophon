@@ -355,8 +355,28 @@ func TestProcessedMissionEventIsNotPending(t *testing.T) {
 	if err != nil || len(pending) != 0 {
 		t.Fatalf("已处理事件不应进入待消费队列: pending=%+v err=%v", pending, err)
 	}
+	if count, countErr := db.CountPendingMissionEvents(ctx, mission.ID); countErr != nil || count != 0 {
+		t.Fatalf("已处理事件待消费计数错误: count=%d err=%v", count, countErr)
+	}
 	events, err := db.ListMissionEventsAfter(ctx, mission.ID, 0, 10)
 	if err != nil || len(events) != 1 || events[0].ID != event.ID {
 		t.Fatalf("已处理事件应保留历史: events=%+v err=%v", events, err)
+	}
+	pendingEvent, err := db.AppendMissionEvent(ctx, MissionEvent{
+		MissionID: mission.ID,
+		Kind:      "mission.pending",
+		DedupeKey: "mission.pending",
+	})
+	if err != nil {
+		t.Fatalf("写入待处理事件失败: %v", err)
+	}
+	if count, countErr := db.CountPendingMissionEvents(ctx, mission.ID); countErr != nil || count != 1 {
+		t.Fatalf("待处理事件计数错误: count=%d err=%v", count, countErr)
+	}
+	if err := db.MarkMissionEventsProcessed(ctx, mission.ID, pendingEvent.Sequence); err != nil {
+		t.Fatalf("确认待处理事件失败: %v", err)
+	}
+	if count, countErr := db.CountPendingMissionEvents(ctx, mission.ID); countErr != nil || count != 0 {
+		t.Fatalf("确认后待处理计数错误: count=%d err=%v", count, countErr)
 	}
 }

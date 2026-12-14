@@ -156,6 +156,10 @@ func TestPlanningBriefBuilderBuildsAssetBrief(t *testing.T) {
 	}
 
 	firstVersion := brief.Scope.StateVersion
+	firstBarrier, firstFull, firstEncoded := splitPlanningStateVersion(firstVersion)
+	if !firstEncoded || firstBarrier == "" || firstFull == "" {
+		t.Fatalf("PlanningBrief 应使用 v2 双哈希 StateVersion: %q", firstVersion)
+	}
 	if _, err := service.db.UpsertProjectFact(ctx, database.ProjectFact{
 		ID: confirmed.ID, ProjectID: "project-tools", AssetID: assetID,
 		FactType: "general", Key: confirmed.Key,
@@ -174,6 +178,92 @@ func TestPlanningBriefBuilderBuildsAssetBrief(t *testing.T) {
 	}
 	if updatedBrief.Scope.StateVersion == firstVersion {
 		t.Fatal("来源数据更新后 PlanningBrief state_version 应变化")
+	}
+	updatedBarrier, updatedFull, updatedEncoded := splitPlanningStateVersion(
+		updatedBrief.Scope.StateVersion,
+	)
+	if !updatedEncoded || updatedBarrier != firstBarrier || updatedFull == firstFull {
+		t.Fatalf(
+			"普通 Fact 增量应只改变 full hash: first=%s updated=%s",
+			firstVersion,
+			updatedBrief.Scope.StateVersion,
+		)
+	}
+	if _, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ID: "hypothesis-concurrent-planner-direction", ProjectID: "project-tools", AssetID: assetID,
+		Dimension: "并行 Planner 新增方向", Technique: "dynamic", Status: "untested",
+		ExecutionState: database.ProjectExecutionOpen, Priority: 80,
+		CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	concurrentBrief, err := builder.BuildBrief(ctx, planning.BriefRequest{
+		UserID: "user-1", ConversationID: "conv-tools",
+		ProjectID: "project-tools", AssetID: assetID, ScopeKind: planning.ScopeAsset,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	concurrentBarrier, _, concurrentEncoded := splitPlanningStateVersion(
+		concurrentBrief.Scope.StateVersion,
+	)
+	if !concurrentEncoded || concurrentBarrier == updatedBarrier {
+		t.Fatal("并行 Planner 新增 Hypothesis 后 barrier hash 必须变化")
+	}
+}
+
+func TestPlanningBriefConstraintFactChangesBarrier(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	builder := NewPlanningBriefBuilder(service)
+	request := planning.BriefRequest{
+		UserID:    "user-1",
+		ProjectID: "project-tools",
+		ScopeKind: planning.ScopeProject,
+	}
+	before, err := builder.BuildBrief(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeBarrier, _, encoded := splitPlanningStateVersion(before.Scope.StateVersion)
+	if !encoded {
+		t.Fatalf("初始 StateVersion 不是 v2: %q", before.Scope.StateVersion)
+	}
+	now := time.Now().UTC()
+	constraint, err := service.db.UpsertProjectFact(ctx, database.ProjectFact{
+		ID:         "constraint-deny-no-upload",
+		ProjectID:  "project-tools",
+		FactType:   "constraint",
+		Key:        "constraint/deny/no-upload",
+		Value:      "禁止上传文件",
+		Summary:    "禁止上传文件",
+		Body:       "所有目标禁止执行文件上传测试",
+		Evidence:   "用户明确要求",
+		Confidence: 95,
+		MemoryKind: "constraint",
+		Priority:   100,
+		CreatedAt:  now,
+		UpdatedAt:  now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := builder.BuildBrief(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterBarrier, _, encoded := splitPlanningStateVersion(after.Scope.StateVersion)
+	if !encoded || afterBarrier == beforeBarrier {
+		t.Fatalf("新增约束 Fact 必须改变 barrier: before=%s after=%s", beforeBarrier, afterBarrier)
+	}
+	found := false
+	for _, item := range after.ProjectContext.Constraints {
+		if strings.Contains(item, constraint.Key) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("约束 Fact 未进入 Planner 约束上下文: %+v", after.ProjectContext.Constraints)
 	}
 }
 

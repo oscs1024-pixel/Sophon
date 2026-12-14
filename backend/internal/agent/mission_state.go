@@ -384,15 +384,30 @@ func (s *Service) buildMissionState(
 		} else {
 			state.PlannerTodos = len(todos)
 		}
-		if pending, triggerErr := s.db.CountPendingAgentTriggers(ctx, conversationID); triggerErr != nil {
-			state.addWarning("读取 Pending Trigger 失败: " + triggerErr.Error())
+		if pending, triggerErr := s.countPendingPlannerEvents(
+			ctx,
+			projectID,
+			userID,
+		); triggerErr != nil {
+			state.addWarning("读取 Pending MissionEvent 失败: " + triggerErr.Error())
 		} else {
 			state.PendingTriggers = pending
 		}
-		focus, focusErr := s.db.GetActiveProjectAssetWorkForConversation(ctx, projectID, userID, conversationID)
+		works, focusErr := s.db.ListActiveProjectAssetWorksForConversation(
+			ctx,
+			projectID,
+			userID,
+			conversationID,
+		)
 		if focusErr != nil {
 			state.addWarning("读取资产焦点失败: " + focusErr.Error())
-		} else if focus != nil {
+		} else if len(works) > 0 {
+			primaryAssetID := ""
+			if handle != nil {
+				primaryAssetID = handle.primaryAsset()
+			}
+			works = orderCoordinatedAssetWorks(works, primaryAssetID)
+			focus := &works[0]
 			focusState := &missionAssetFocusState{
 				AssetID:        focus.AssetID,
 				Name:           focus.AssetName,

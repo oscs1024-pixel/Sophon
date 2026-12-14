@@ -9,9 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	agentpkg "sophon/internal/agent"
 	"sophon/internal/config"
 	"sophon/internal/storage"
 	"sophon/internal/task"
+	"sophon/internal/workprofile"
 
 	"github.com/gin-gonic/gin"
 )
@@ -140,6 +142,150 @@ func TestSettingsUpdateSavesMaxHypotheses(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "max_hypotheses: 300") {
 		t.Fatalf("活跃假设上限未写入配置: %s", raw)
+	}
+}
+
+func TestSettingsUpdateSavesWorkProfileBudgets(t *testing.T) {
+	path := writeEnvLockTestConfig(t, "agent:\n  max_iterations: 40\n")
+	handler := &SettingsHandler{
+		cfg: config.Config{
+			ConfigPath:         path,
+			AgentMaxIterations: 40,
+		},
+		configPath: path,
+	}
+	budgets := map[string]interface{}{}
+	for _, id := range workprofile.ConfigurableProfileIDs() {
+		budgets[id] = map[string]int{
+			"minutes":          180,
+			"hypotheses":       40,
+			"activeHypotheses": 8,
+			"workerMinutes":    120,
+			"workerToolCalls":  600,
+		}
+	}
+	body, err := json.Marshal(map[string]interface{}{
+		"agent": map[string]interface{}{"workProfileBudgets": budgets},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := performSettingsUpdate(t, handler, string(body))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d: %s", recorder.Code, recorder.Body.String())
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读取配置失败: %v", err)
+	}
+	for _, expected := range []string{
+		"work_profile_budgets:",
+		"web_pentest:",
+		"source_audit:",
+		"active_hypotheses: 8",
+		"worker_tool_calls: 600",
+	} {
+		if !strings.Contains(string(raw), expected) {
+			t.Fatalf("场景预算未写入配置 %q: %s", expected, raw)
+		}
+	}
+	if got := handler.cfg.WorkProfileBudgets[workprofile.WebPentest]; got.Minutes == nil ||
+		*got.Minutes != 180 || got.ActiveHypotheses == nil || *got.ActiveHypotheses != 8 {
+		t.Fatalf("场景预算未热更新到设置状态: %+v", got)
+	}
+
+	partial, err := json.Marshal(map[string]interface{}{
+		"agent": map[string]interface{}{
+			"workProfileBudgets": map[string]interface{}{
+				workprofile.WebPentest: map[string]int{
+					"minutes":          1,
+					"hypotheses":       2,
+					"activeHypotheses": 3,
+					"workerMinutes":    4,
+					"workerToolCalls":  5,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder = performSettingsUpdate(t, handler, string(partial))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("缺少场景应返回 400，实际 %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestSettingsWorkProfileBudgetsReloadRealAgentRegistry(t *testing.T) {
+	path := writeEnvLockTestConfig(t, "agent:\n  mock: true\n  multi_profile_enabled: true\n")
+	cfg := config.Config{
+		ConfigPath:                 path,
+		AgentMock:                  true,
+		LLMModel:                   "mock-model",
+		MultiProfileEnabled:        true,
+		AgentMaxIterations:         40,
+		AgentMaxConcurrentSessions: 5,
+	}
+	service, err := agentpkg.NewService(nil, cfg, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := &SettingsHandler{
+		cfg:        cfg,
+		agent:      service,
+		configPath: path,
+	}
+	budgets := map[string]interface{}{}
+	for _, id := range workprofile.ConfigurableProfileIDs() {
+		budgets[id] = map[string]int{
+			"minutes":          180,
+			"hypotheses":       40,
+			"activeHypotheses": 8,
+			"workerMinutes":    120,
+			"workerToolCalls":  600,
+		}
+	}
+	body, err := json.Marshal(map[string]interface{}{
+		"agent": map[string]interface{}{"workProfileBudgets": budgets},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := performSettingsUpdate(t, handler, string(body))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d: %s", recorder.Code, recorder.Body.String())
+	}
+	effective := service.WorkProfileBudgets()
+	for _, id := range workprofile.ConfigurableProfileIDs() {
+		budget := effective[id]
+		if budget.Minutes != 180 || budget.Hypotheses != 40 ||
+			budget.ActiveHypotheses != 8 || budget.WorkerMinutes != 120 ||
+			budget.WorkerToolCalls != 600 {
+			t.Fatalf("场景 %s 未热更新到真实 Agent Registry: %+v", id, budget)
+		}
+	}
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.GET("/settings/ai", handler.AIStatus)
+	statusRecorder := httptest.NewRecorder()
+	statusRequest := httptest.NewRequest(http.MethodGet, "/settings/ai", nil)
+	router.ServeHTTP(statusRecorder, statusRequest)
+	if statusRecorder.Code != http.StatusOK {
+		t.Fatalf("读取设置失败: %d %s", statusRecorder.Code, statusRecorder.Body.String())
+	}
+	var statusPayload struct {
+		Values struct {
+			Agent struct {
+				WorkProfileBudgets map[string]workprofile.Budget `json:"workProfileBudgets"`
+			} `json:"agent"`
+		} `json:"values"`
+	}
+	if err := json.Unmarshal(statusRecorder.Body.Bytes(), &statusPayload); err != nil {
+		t.Fatal(err)
+	}
+	if got := statusPayload.Values.Agent.WorkProfileBudgets[workprofile.WebPentest]; got.Minutes != 180 {
+		t.Fatalf("设置接口未返回热更新后的场景预算: %+v", got)
 	}
 }
 

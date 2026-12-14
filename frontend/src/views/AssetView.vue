@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 
 import { apiDelete, apiGet, apiPost, apiPut } from '../api/client'
 import DataPagination from '../components/DataPagination.vue'
@@ -24,6 +24,10 @@ interface Asset {
   criticality: string
   riskScore: number
   httpStatusCode: number
+  httpIp?: string
+  httpHost?: string
+  httpPort?: number
+  httpScheme?: string
   httpTitle: string
   httpBodyLength: number
   httpProbeState: string
@@ -102,9 +106,37 @@ const CRITICALITY_OPTIONS = [
 
 const KNOWN_KINDS = ['domain', 'ip', 'url', 'source']
 
+interface AssetColumnDefinition {
+  key: string
+  labelKey: string
+  defaultWidth: number
+  minWidth: number
+}
+
+const ASSET_COLUMN_WIDTHS_STORAGE_KEY = 'sophon.asset.table.column-widths.v1'
+const ASSET_COLUMNS: AssetColumnDefinition[] = [
+  { key: 'ip', labelKey: 'asset.ip', defaultWidth: 120, minWidth: 90 },
+  { key: 'domain', labelKey: 'asset.domain', defaultWidth: 280, minWidth: 160 },
+  { key: 'port', labelKey: 'asset.portService', defaultWidth: 150, minWidth: 110 },
+  { key: 'url', labelKey: 'asset.url', defaultWidth: 380, minWidth: 180 },
+  { key: 'title', labelKey: 'project.assetHTTPTitle', defaultWidth: 240, minWidth: 130 },
+  { key: 'status', labelKey: 'asset.statusCode', defaultWidth: 100, minWidth: 80 },
+  { key: 'fingerprint', labelKey: 'fingerprint.column', defaultWidth: 230, minWidth: 140 },
+  { key: 'length', labelKey: 'project.assetHTTPLength', defaultWidth: 100, minWidth: 70 },
+  { key: 'screenshot', labelKey: 'project.assetHTTPScreenshot', defaultWidth: 160, minWidth: 120 },
+  { key: 'project', labelKey: 'asset.project', defaultWidth: 130, minWidth: 90 },
+  { key: 'source', labelKey: 'asset.source', defaultWidth: 160, minWidth: 110 },
+  { key: 'state', labelKey: 'common.status', defaultWidth: 110, minWidth: 80 },
+  { key: 'actions', labelKey: 'common.actions', defaultWidth: 170, minWidth: 130 },
+]
+
 const assets = ref<Asset[]>([])
 const projects = ref<Project[]>([])
 const fingerprintOptions = ref<AssetFingerprintFilterOption[]>([])
+const assetColumnWidths = ref<number[]>(
+  ASSET_COLUMNS.map((column) => column.defaultWidth),
+)
+const activeAssetColumnResize = ref(-1)
 const loading = ref(false)
 const error = ref('')
 const notice = ref('')
@@ -116,8 +148,6 @@ const deleteImpactLoading = ref(false)
 const deleteImpactError = ref('')
 const deleting = ref(false)
 const fingerprintTarget = ref<Asset | null>(null)
-const copiedId = ref('')
-let copyTimer: number | undefined
 
 const filters = reactive({
   search: '',
@@ -153,13 +183,18 @@ const averageRisk = computed(() => {
     assets.value.reduce((sum, asset) => sum + asset.riskScore, 0) / assets.value.length,
   )
 })
+const assetTableMinWidth = computed(() =>
+  Math.max(
+    1580,
+    assetColumnWidths.value.reduce((total, width) => total + width, 0),
+  ),
+)
+
+let assetColumnResizeStartX = 0
+let assetColumnResizeStartWidth = 0
 
 function statusLabel(value: string) {
   return STATUS_OPTIONS.find((option) => option.value === value)?.label ?? value
-}
-
-function criticalityLabel(value: string) {
-  return CRITICALITY_OPTIONS.find((option) => option.value === value)?.label ?? value
 }
 
 function kindLabel(value: string) {
@@ -177,15 +212,6 @@ function sourceLabel(value: string) {
   return label === key ? t('asset.sourceUnknown') : label
 }
 
-function qualityLabel(value?: string) {
-  if (!value || value === 'valid') {
-    return ''
-  }
-  const key = `asset.quality.${value}`
-  const label = t(key)
-  return label === key ? value : label
-}
-
 function projectName(projectId: string) {
   if (!projectId) {
     return t('asset.unlinked')
@@ -193,37 +219,184 @@ function projectName(projectId: string) {
   return projects.value.find((project) => project.id === projectId)?.name ?? projectId
 }
 
-function assetHTTPState(asset: Asset) {
-  if (asset.kind === 'source') {
+function normalizedAssetColumnWidth(index: number, width: number) {
+  const column = ASSET_COLUMNS[index]
+  if (!column || !Number.isFinite(width)) {
+    return column?.defaultWidth ?? 100
+  }
+  return Math.min(1600, Math.max(column.minWidth, Math.round(width)))
+}
+
+function loadAssetColumnWidths() {
+  try {
+    const stored = window.localStorage.getItem(ASSET_COLUMN_WIDTHS_STORAGE_KEY)
+    const widths = stored ? JSON.parse(stored) : null
+    if (!Array.isArray(widths) || widths.length !== ASSET_COLUMNS.length) {
+      return
+    }
+    assetColumnWidths.value = ASSET_COLUMNS.map((column, index) =>
+      normalizedAssetColumnWidth(index, Number(widths[index]) || column.defaultWidth),
+    )
+  } catch {
+    // Ignore malformed browser preferences and retain defaults.
+  }
+}
+
+function saveAssetColumnWidths() {
+  try {
+    window.localStorage.setItem(
+      ASSET_COLUMN_WIDTHS_STORAGE_KEY,
+      JSON.stringify(assetColumnWidths.value),
+    )
+  } catch {
+    // Column resizing remains available when storage is disabled.
+  }
+}
+
+function moveAssetColumnResize(event: PointerEvent) {
+  const index = activeAssetColumnResize.value
+  if (index < 0) {
+    return
+  }
+  event.preventDefault()
+  assetColumnWidths.value[index] = normalizedAssetColumnWidth(
+    index,
+    assetColumnResizeStartWidth + event.clientX - assetColumnResizeStartX,
+  )
+}
+
+function stopAssetColumnResize() {
+  if (activeAssetColumnResize.value >= 0) {
+    saveAssetColumnWidths()
+  }
+  activeAssetColumnResize.value = -1
+  document.removeEventListener('pointermove', moveAssetColumnResize)
+  document.removeEventListener('pointerup', stopAssetColumnResize)
+  document.removeEventListener('pointercancel', stopAssetColumnResize)
+  document.body.classList.remove('asset-column-resizing')
+}
+
+function beginAssetColumnResize(index: number, event: PointerEvent) {
+  if (
+    window.matchMedia('(max-width: 760px)').matches ||
+    (event.pointerType === 'mouse' && event.button !== 0)
+  ) {
+    return
+  }
+  event.preventDefault()
+  activeAssetColumnResize.value = index
+  assetColumnResizeStartX = event.clientX
+  assetColumnResizeStartWidth = assetColumnWidths.value[index] ?? ASSET_COLUMNS[index].defaultWidth
+  document.addEventListener('pointermove', moveAssetColumnResize)
+  document.addEventListener('pointerup', stopAssetColumnResize)
+  document.addEventListener('pointercancel', stopAssetColumnResize)
+  document.body.classList.add('asset-column-resizing')
+}
+
+function resizeAssetColumnWithKeyboard(index: number, delta: number) {
+  if (window.matchMedia('(max-width: 760px)').matches) {
+    return
+  }
+  const width = assetColumnWidths.value[index] ?? ASSET_COLUMNS[index].defaultWidth
+  assetColumnWidths.value[index] = normalizedAssetColumnWidth(index, width + delta)
+  saveAssetColumnWidths()
+}
+
+function assetIP(asset: Asset) {
+  if (asset.httpIp) {
+    return asset.httpIp
+  }
+  return asset.kind === 'ip' ? asset.value : '-'
+}
+
+function assetDomain(asset: Asset) {
+  if (asset.httpHost) {
+    return asset.httpHost
+  }
+  const value = asset.value.trim()
+  if (!value) {
     return '-'
   }
-  if (!asset.httpProbeState) {
-    return t('project.assetHTTPPending')
+  try {
+    const parsed = new URL(value.includes('://') ? value : `http://${value}`)
+    return parsed.hostname || value
+  } catch {
+    return value.split('/')[0]?.split(':')[0] || value
+  }
+}
+
+function assetPort(asset: Asset) {
+  if (asset.httpPort) {
+    return asset.httpPort
+  }
+  const value = asset.value.trim()
+  try {
+    const parsed = new URL(value.includes('://') ? value : `http://${value}`)
+    if (parsed.port) {
+      return parsed.port
+    }
+    return parsed.protocol === 'https:' ? 443 : parsed.protocol === 'http:' ? 80 : '-'
+  } catch {
+    return '-'
+  }
+}
+
+function assetService(asset: Asset) {
+  if (asset.httpScheme) {
+    return asset.httpScheme
+  }
+  const value = asset.value.toLowerCase()
+  if (value.startsWith('https://') || asset.httpPort === 443) {
+    return 'https'
+  }
+  if (value.startsWith('http://') || asset.httpPort === 80) {
+    return 'http'
+  }
+  return asset.kind === 'url' ? 'http' : '-'
+}
+
+function assetURL(asset: Asset) {
+  const value = asset.value.trim()
+  if (/^https?:\/\//i.test(value)) {
+    return value
+  }
+  if (!['domain', 'ip', 'host'].includes(asset.kind)) {
+    return value || '-'
+  }
+  const host = assetDomain(asset)
+  if (!host || host === '-') {
+    return value || '-'
+  }
+  const scheme = assetService(asset) === 'https' ? 'https' : 'http'
+  const port = String(assetPort(asset))
+  const defaultPort = scheme === 'https' ? '443' : '80'
+  const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+  const portSuffix = port && port !== '-' && port !== defaultPort ? `:${port}` : ''
+  return `${scheme}://${formattedHost}${portSuffix}`
+}
+
+function assetStatusCode(asset: Asset) {
+  if (asset.httpProbeState === 'triage_failed') {
+    return t('project.assetHTTPFailed')
   }
   if (asset.httpProbeState === 'pending' || asset.httpProbeState === 'stale') {
     return t('project.assetHTTPPending')
   }
-  if (asset.httpDuplicateOfAssetId) {
-    return t('project.assetHTTPDuplicate')
-  }
-  if (asset.httpProbeState === 'triage_failed') {
-    return t('project.assetHTTPFailed')
-  }
-  return asset.httpStatusCode ? `HTTP ${asset.httpStatusCode}` : t('project.assetHTTPReady')
+  return asset.httpStatusCode ? String(asset.httpStatusCode) : '-'
 }
 
 function assetHTTPTone(asset: Asset) {
   if (asset.httpDuplicateOfAssetId) {
     return 'duplicate'
   }
+  if (asset.httpStatusCode) {
+    return 'ready'
+  }
   if (asset.httpProbeState === 'triage_failed') {
     return 'failed'
   }
   if (asset.httpProbeState === 'pending' || asset.httpProbeState === 'stale') {
     return 'pending'
-  }
-  if (asset.httpStatusCode) {
-    return 'ready'
   }
   return 'pending'
 }
@@ -233,6 +406,12 @@ function assetHTTPLength(asset: Asset) {
 }
 
 function assetScreenshotState(asset: Asset) {
+  if (asset.httpProbeState === 'triage_failed') {
+    return 'unavailable'
+  }
+  if (asset.httpProbeState === 'pending' || asset.httpProbeState === 'stale') {
+    return 'unavailable'
+  }
   if (asset.httpScreenshotState === 'ready') {
     return 'ready'
   }
@@ -539,39 +718,6 @@ function saveDraft() {
   }, isEdit ? t('asset.updated') : t('asset.created'))
 }
 
-async function copyAssetValue(asset: Asset) {
-  let copied = false
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(asset.value)
-      copied = true
-    }
-  } catch {
-    copied = false
-  }
-  if (!copied) {
-    const textarea = document.createElement('textarea')
-    textarea.value = asset.value
-    textarea.style.position = 'fixed'
-    textarea.style.opacity = '0'
-    document.body.appendChild(textarea)
-    textarea.select()
-    copied = document.execCommand('copy')
-    textarea.remove()
-  }
-  if (copied) {
-    copiedId.value = asset.id
-    if (copyTimer) {
-      window.clearTimeout(copyTimer)
-    }
-    copyTimer = window.setTimeout(() => {
-      copiedId.value = ''
-    }, 1800)
-    notice.value = t('asset.copied')
-  } else {
-    error.value = t('asset.copyFailed')
-  }
-}
 
 async function requestDelete(asset: Asset) {
   if (canDelete.value) {
@@ -637,14 +783,12 @@ function changeAssetPageSize(pageSize: number) {
 }
 
 onMounted(() => {
+  loadAssetColumnWidths()
   void Promise.all([load(), loadProjects(), loadFingerprintOptions()])
 })
 
-onUnmounted(() => {
-  if (copyTimer) {
-    window.clearTimeout(copyTimer)
-  }
-})
+onBeforeUnmount(stopAssetColumnResize)
+
 </script>
 
 <template>
@@ -798,61 +942,63 @@ onUnmounted(() => {
       <div v-if="loading && !assets.length" class="asset-loading"><i></i><i></i><i></i><span>{{ t('common.loading') }}</span></div>
       <div v-else-if="!assets.length" class="asset-empty"><span class="asset-empty-robot" aria-hidden="true"><i></i><b></b><b></b></span><strong>{{ t('asset.empty') }}</strong></div>
       <div v-else class="asset-table-wrap">
-        <table class="asset-table">
+        <table
+          class="asset-table"
+          :style="{ minWidth: `${assetTableMinWidth}px`, tableLayout: 'fixed' }"
+        >
+          <colgroup>
+            <col
+              v-for="(column, index) in ASSET_COLUMNS"
+              :key="column.key"
+              :style="{ width: `${assetColumnWidths[index]}px` }"
+            />
+          </colgroup>
           <thead>
             <tr>
-              <th>{{ t('project.assetName') }}</th>
-              <th>{{ t('project.assetKind') }}</th>
-              <th>{{ t('project.assetValue') }}</th>
-              <th>{{ t('project.assetHTTP') }}</th>
-              <th>{{ t('project.assetHTTPTitle') }}</th>
-              <th>{{ t('fingerprint.column') }}</th>
-              <th>{{ t('project.assetHTTPLength') }}</th>
-              <th>{{ t('project.assetHTTPScreenshot') }}</th>
-              <th>{{ t('asset.project') }}</th>
-              <th>{{ t('asset.source') }}</th>
-              <th class="asset-status-column">{{ t('common.status') }}</th>
-              <th>{{ t('project.assetCriticality') }}</th>
-              <th>{{ t('project.assetRisk') }}</th>
-              <th>{{ t('common.updatedAt') }}</th>
-              <th>{{ t('common.actions') }}</th>
+              <th
+                v-for="(column, index) in ASSET_COLUMNS"
+                :key="column.key"
+                :class="{ 'asset-status-column': column.key === 'state' }"
+              >
+                <span>{{ t(column.labelKey) }}</span>
+                <button
+                  class="asset-column-resizer"
+                  type="button"
+                  :aria-label="`${t(column.labelKey)} · ${t('asset.resizeColumn')}`"
+                  :title="t('asset.resizeColumn')"
+                  @pointerdown.prevent.stop="beginAssetColumnResize(index, $event)"
+                  @keydown.left.prevent.stop="resizeAssetColumnWithKeyboard(index, -16)"
+                  @keydown.right.prevent.stop="resizeAssetColumnWithKeyboard(index, 16)"
+                />
+              </th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="asset in assets" :key="asset.id" :class="`risk-${riskTone(asset.riskScore)}`">
+              <td><code class="asset-ip-value">{{ assetIP(asset) }}</code></td>
               <td>
-                <button class="asset-name-cell" type="button" :disabled="!canWrite" @click="openEdit(asset)">
-                  <span class="asset-kind-glyph compact" :class="`tone-${kindTone(asset.kind)}`">
-                    <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" /><path d="M8 12h8M12 8v8" /></svg>
-                  </span>
-                  <span><strong>{{ asset.name }}</strong><small>{{ asset.id.slice(0, 10) }}</small></span>
-                </button>
-              </td>
-              <td><span class="asset-kind-badge" :class="`tone-${kindTone(asset.kind)}`">{{ kindLabel(asset.kind) }}</span></td>
-              <td>
-                <div class="asset-value-cell">
-                  <code :title="asset.value">{{ asset.value }}</code>
-                  <small
-                    v-if="qualityLabel(asset.qualityStatus)"
-                    class="asset-quality-badge"
-                    :class="`quality-${asset.qualityStatus}`"
-                  >
-                    {{ qualityLabel(asset.qualityStatus) }}
-                  </small>
-                  <button type="button" :title="t('asset.copyValue')" @click="copyAssetValue(asset)">
-                    <svg v-if="copiedId !== asset.id" viewBox="0 0 24 24"><rect x="8" y="8" width="11" height="11" rx="2" /><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3" /></svg>
-                    <svg v-else viewBox="0 0 24 24"><path d="m5 12 4 4L19 6" /></svg>
-                  </button>
+                <div class="asset-domain-value">
+                  <code :title="asset.value">{{ assetDomain(asset) }}</code>
+                  <small>{{ asset.name || asset.kind }}</small>
                 </div>
               </td>
               <td>
-                <span class="asset-http-state" :class="`tone-${assetHTTPTone(asset)}`">
-                  {{ assetHTTPState(asset) }}
-                </span>
+                <div class="asset-port-value">
+                  <strong>{{ assetPort(asset) }}</strong>
+                  <span>{{ assetService(asset) }}</span>
+                </div>
+              </td>
+              <td class="asset-url-cell">
+                <code :title="assetURL(asset)">{{ assetURL(asset) }}</code>
               </td>
               <td>
                 <span class="asset-http-title" :title="asset.httpTitle">
                   {{ asset.httpTitle || '-' }}
+                </span>
+              </td>
+              <td>
+                <span class="asset-http-state" :class="`tone-${assetHTTPTone(asset)}`">
+                  {{ assetStatusCode(asset) }}
                 </span>
               </td>
               <td>
@@ -871,7 +1017,7 @@ onUnmounted(() => {
                 <span v-else class="asset-fingerprint-empty">-</span>
               </td>
               <td><span class="asset-http-length">{{ assetHTTPLength(asset) }}</span></td>
-              <td>
+              <td class="asset-screenshot-cell">
                 <a
                   v-if="assetScreenshotState(asset) === 'ready'"
                   class="asset-screenshot-link"
@@ -901,14 +1047,6 @@ onUnmounted(() => {
               <td><span class="asset-project-badge">{{ projectName(asset.projectId) }}</span></td>
               <td class="asset-source-cell"><span class="asset-source-badge" :class="`source-${asset.source || 'unknown'}`">{{ sourceLabel(asset.source) }}</span></td>
               <td class="asset-status-column"><span class="asset-state" :class="`tone-${asset.status}`"><i></i>{{ statusLabel(asset.status) }}</span></td>
-              <td><span class="asset-criticality" :class="`tone-${asset.criticality}`">{{ criticalityLabel(asset.criticality) }}</span></td>
-              <td>
-                <div class="asset-risk" :class="`tone-${riskTone(asset.riskScore)}`">
-                  <strong>{{ asset.riskScore }}</strong>
-                  <span><i :style="{ width: `${Math.max(0, Math.min(100, asset.riskScore))}%` }"></i></span>
-                </div>
-              </td>
-              <td class="asset-time">{{ formatTime(asset.updatedAt) }}</td>
               <td>
                 <div class="asset-row-actions">
                   <button v-if="canWrite" class="button compact" type="button" @click="openEdit(asset)">
@@ -1564,7 +1702,7 @@ onUnmounted(() => {
 
 .asset-table-section .asset-table {
   width: 100%;
-  min-width: 1440px;
+  min-width: 1580px;
   border: 1px solid var(--line);
   border-collapse: collapse;
   background: var(--surface);
@@ -1581,12 +1719,52 @@ onUnmounted(() => {
 }
 
 .asset-table-section .asset-table th {
+  position: relative;
   color: var(--text-secondary);
   background: var(--surface-soft);
   font-family: var(--mono);
   font-size: 11px;
   font-weight: 700;
   white-space: nowrap;
+}
+
+.asset-column-resizer {
+  position: absolute;
+  z-index: 3;
+  top: 0;
+  right: -5px;
+  width: 10px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.asset-column-resizer::after {
+  position: absolute;
+  top: 20%;
+  bottom: 20%;
+  left: 4px;
+  width: 2px;
+  border-radius: 1px;
+  background: color-mix(in srgb, var(--asset-accent) 55%, transparent);
+  content: '';
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.asset-column-resizer:hover::after,
+.asset-column-resizer:focus-visible::after {
+  opacity: 1;
+}
+
+:global(body.asset-column-resizing),
+:global(body.asset-column-resizing *) {
+  cursor: col-resize !important;
+  user-select: none !important;
 }
 
 .asset-table-section .asset-table tbody tr,
@@ -1621,6 +1799,91 @@ onUnmounted(() => {
 
 .asset-table-section .asset-status-column {
   min-width: 82px;
+}
+
+.asset-table-section .asset-domain-value {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.asset-table-section .asset-url-cell code {
+  width: 100%;
+  max-width: 100%;
+}
+
+.asset-table-section .asset-http-title {
+  width: 100%;
+  max-width: 100%;
+}
+
+.asset-table-section .asset-fingerprint-cell {
+  max-width: 100%;
+}
+
+.asset-ip-value,
+.asset-domain-value code {
+  color: var(--text-primary);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.asset-domain-value {
+  display: grid;
+  gap: 2px;
+  max-width: 240px;
+}
+
+.asset-domain-value code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.asset-domain-value small {
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.asset-port-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.asset-port-value strong {
+  color: var(--text-primary);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.asset-port-value span {
+  padding: 2px 6px;
+  border-radius: 10px;
+  color: var(--text-secondary);
+  background: var(--surface-soft);
+  font-family: var(--mono);
+  font-size: 9px;
+}
+
+.asset-url-cell code {
+  display: block;
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.asset-http-title {
+  display: block;
+  max-width: 220px;
+  overflow: hidden;
+  color: var(--text-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .asset-table-section .asset-row-actions {
@@ -2174,7 +2437,7 @@ onUnmounted(() => {
 }
 
 .asset-table {
-  min-width: 1440px;
+  min-width: 1600px;
   border-collapse: separate;
   border-spacing: 0;
 }
@@ -2400,9 +2663,14 @@ onUnmounted(() => {
   font-family: var(--mono);
 }
 
+.asset-screenshot-cell {
+  overflow: hidden;
+}
+
 .asset-screenshot-link {
   display: block;
   width: 180px;
+  max-width: 100%;
   height: 101px;
   overflow: hidden;
   border: 1px solid var(--border);
@@ -3201,14 +3469,13 @@ onUnmounted(() => {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto auto;
     grid-template-areas:
-      'name name actions'
-      'kind status criticality'
-      'value value value'
-      'http http length'
-      'screenshot screenshot screenshot'
+      'ip ip actions'
+      'domain domain port'
+      'url url url'
       'title title title'
-      'fingerprints fingerprints fingerprints'
-      'project project risk'
+      'code code fingerprints'
+      'length length screenshot'
+      'project project status'
       'source source source';
     gap: 5px;
     padding: 9px;
@@ -3222,21 +3489,24 @@ onUnmounted(() => {
   }
 
   .asset-table td:first-child {
-    grid-area: name;
+    grid-area: ip;
   }
 
   .asset-table td:nth-child(2) {
-    grid-area: kind;
+    grid-area: domain;
     display: flex;
     align-items: center;
   }
 
   .asset-table td:nth-child(3) {
-    grid-area: value;
+    grid-area: port;
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
   }
 
   .asset-table td:nth-child(4) {
-    grid-area: http;
+    grid-area: url;
     display: flex;
     align-items: center;
   }
@@ -3248,19 +3518,25 @@ onUnmounted(() => {
   }
 
   .asset-table td:nth-child(6) {
-    grid-area: fingerprints;
+    grid-area: code;
     display: flex;
     align-items: center;
   }
 
   .asset-table td:nth-child(7) {
+    grid-area: fingerprints;
+    display: flex;
+    align-items: center;
+  }
+
+  .asset-table td:nth-child(8) {
     grid-area: length;
     display: flex;
     align-items: center;
     justify-content: flex-end;
   }
 
-  .asset-table td:nth-child(8) {
+  .asset-table td:nth-child(9) {
     grid-area: screenshot;
     display: flex;
     align-items: center;
@@ -3268,43 +3544,30 @@ onUnmounted(() => {
 
   .asset-screenshot-link {
     width: 220px;
+    max-width: 100%;
     height: 124px;
   }
 
-  .asset-table td:nth-child(9) {
+  .asset-url-cell code {
+    max-width: calc(100vw - 40px);
+  }
+
+  .asset-table td:nth-child(10) {
     grid-area: project;
     display: flex;
     align-items: center;
   }
 
-  .asset-table td:nth-child(10) {
+  .asset-table td:nth-child(11) {
     grid-area: source;
     display: flex;
     align-items: center;
   }
 
-  .asset-table td:nth-child(11) {
+  .asset-table td:nth-child(12) {
     grid-area: status;
     display: flex;
     align-items: center;
-  }
-
-  .asset-table td:nth-child(12) {
-    grid-area: criticality;
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-  }
-
-  .asset-table td:nth-child(13) {
-    grid-area: risk;
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-  }
-
-  .asset-table td:nth-child(14) {
-    display: none;
   }
 
   .asset-table td:last-child {

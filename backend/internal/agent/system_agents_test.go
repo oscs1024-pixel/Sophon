@@ -76,12 +76,15 @@ func TestSystemAgentRolesSeedCanonicalIdentityAndPrompt(t *testing.T) {
 		{SystemVulnerabilityWriterID, SystemVulnerabilityWriterName, vulnerabilityWriterPrompt},
 		{SystemDeepPathPlannerID, SystemDeepPathPlannerName, deepPathPlannerAgentPrompt},
 		{SystemDeepPathWorkerID, SystemDeepPathWorkerName, deepPathWorkerAgentPrompt},
+		{SystemAssetGuardID, SystemAssetGuardName, ""},
 	} {
 		role, err := db.GetAgentRole(ctx, expected.id)
 		if err != nil {
 			t.Fatalf("读取 %s 失败: %v", expected.name, err)
 		}
-		if role.Name != expected.name || !role.Enabled || !role.Builtin || role.Prompt != expected.prompt {
+		if role.Name != expected.name || !role.Enabled || !role.Builtin ||
+			(expected.prompt != "" && role.Prompt != expected.prompt) ||
+			strings.TrimSpace(role.Prompt) == "" {
 			t.Fatalf("%s 初始状态错误: %+v", expected.name, role)
 		}
 	}
@@ -404,20 +407,27 @@ func TestDeepPathAgentPromptsContainOperationalContracts(t *testing.T) {
 				"任务图变化时被频繁唤醒",
 				"硬底线",
 				"PlanningBrief",
-				"project_submit_planning_decision",
-				"candidate_directions",
+				"planner_add_intents",
+				"project_prove_goal",
+				"planner_todo_update",
 				"asset_id",
-				"objective",
-				"why_now",
 				"expected_evidence",
 				"priority",
-				"required",
-				"auto_followup",
 				"analysis_phase",
-				"planning_brief_state_version",
+				"goal_id",
+				"parent_intent_id",
+				"Todo 已经预注入 Prompt，不要调用 `planner_todo_list`",
+				"当前资产必须已授权、HTTP 探测完成、非重复、非阻断",
+				"新建意图前，先审计当前资产有没有相同或类似的工作正在执行或已经完成",
+				"发现重复就不要再新建意图",
+				"续接 intent <id>",
+				"深度优先于广度和覆盖度",
+				"DeadEnds` 是平台生成的候选归并",
+				"不得仅因为 Technique 是 `direct_intent` 或 `coverage_spec` 为空就否定 `tested_clean`",
 				"read_only",
 				"能力模式",
-				"本轮 planning_task 如下",
+				"此模式不适用顶部“必须新增方向”的硬底线",
+				"不再组装或提交 `PlanningDecision`",
 			},
 		},
 		{
@@ -515,14 +525,41 @@ func TestPlannerAndWorkerPreferPreloadedContext(t *testing.T) {
 	if !strings.Contains(deepPathWorkerAgentPrompt, "状态包") {
 		t.Fatalf("Worker Prompt 未要求优先使用预加载态势")
 	}
-	if !strings.Contains(deepPathPlannerAgentPrompt, "按需调用") {
-		t.Fatalf("Planner Prompt 未要求按需查询缺失信息")
+	if !strings.Contains(deepPathPlannerAgentPrompt, "truncated=true") ||
+		!strings.Contains(deepPathPlannerAgentPrompt, "最多 2 次") {
+		t.Fatalf("Planner Prompt 未限制按需补查次数")
+	}
+	if !strings.Contains(deepPathPlannerAgentPrompt, "禁止自行执行外部情报") {
+		t.Fatalf("Planner Prompt 未禁止主动信息收集")
 	}
 	if !strings.Contains(deepPathPlannerAgentPrompt, "不重复全量查询") {
 		t.Fatalf("Planner Prompt 未限制重复全量查询")
 	}
+	if !strings.Contains(deepPathPlannerAgentPrompt, "http_request 无法表达") ||
+		!strings.Contains(deepPathWorkerAgentPrompt, "http_request 无法表达") {
+		t.Fatalf("Planner/Worker Prompt 未声明 http_request 能力不足时使用 exec 回退")
+	}
+	if !strings.Contains(mainAgentPrompt, `project_list(resource="assets"`) ||
+		!strings.Contains(mainAgentPrompt, "Main Agent 手工登记的资产即视为对该精确资产的测试授权") ||
+		!strings.Contains(mainAgentPrompt, "不得复用清单中的其他 asset_id") {
+		t.Fatalf("Main Agent Prompt 未要求新目标先查清单、登记并使用精确资产 ID")
+	}
 	if strings.Contains(deepPathPlannerAgentPrompt, "validation_steps") {
 		t.Fatalf("Planner Prompt 不应引用不存在的 validation_steps 字段")
+	}
+	if strings.Contains(deepPathPlannerAgentPrompt, "本轮 planning_task 如下") {
+		t.Fatalf("Planner YAML 不应保留悬空的 planning_task 引导句")
+	}
+	for _, forbidden := range []string{
+		"project_recheck_hypothesis",
+		"orchestrator_control",
+	} {
+		if strings.Contains(deepPathPlannerAgentPrompt, forbidden) {
+			t.Fatalf("Planner Prompt 不应开放旧控制工具 %q", forbidden)
+		}
+	}
+	if !strings.Contains(deepPathPlannerAgentPrompt, "planner_todo_update") {
+		t.Fatal("Planner Prompt 应启用跨唤醒规划待办")
 	}
 }
 
@@ -558,16 +595,13 @@ func TestPlannerOwnsFindingFollowUpDecision(t *testing.T) {
 		"收到 Finding Trigger 后",
 		"系统不会为你预生成默认后续任务",
 		"应停止派生",
-		"空值、单值、批量和有限枚举分别计算",
-		"预算耗尽时选择 wait 或 stop",
+		"覆盖单元按目标、入口、参数语义和测试条件划分",
+		"预算耗尽",
 		"PlanningBrief",
-		"选择 complete 时",
-		"project_submit_planning_decision",
-		"不要生成 Hypothesis ID、Fact key、coverage key",
-		"priority、required、auto_followup 是不同概念",
-		"closed_directions",
-		"planning_brief_state_version",
-		"wait/stop/complete 不提供 candidate_directions",
+		"planner_add_intents",
+		"project_prove_goal",
+		"没有新方向时不要调用任何新增工具",
+		"没有 open/running Hypothesis 时，本轮必须新增至少一条方向",
 	} {
 		if !strings.Contains(deepPathPlannerAgentPrompt, phrase) {
 			t.Fatalf("Planner Prompt 缺少 Finding 后续判断规则 %q", phrase)
@@ -575,9 +609,9 @@ func TestPlannerOwnsFindingFollowUpDecision(t *testing.T) {
 	}
 	for _, legacy := range []string{
 		"project_plan_hypotheses",
-		"requires/produces",
-		"planning_state_changed",
-		"planning_lease_lost",
+		"决策结果必须通过 `project_submit_planning_decision`",
+		"PlanningDecision 字段：",
+		"candidate_direction 字段：",
 	} {
 		if strings.Contains(deepPathPlannerAgentPrompt, legacy) {
 			t.Fatalf("Planner Prompt 不应继续暴露低层机制 %q", legacy)

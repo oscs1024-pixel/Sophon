@@ -143,6 +143,9 @@ const batchParentSelected = computed(() => currentConversation.value?.kind === '
 const currentConversationRunning = computed(
   () => currentConversation.value?.status === 'running',
 )
+const currentConversationBusy = computed(() =>
+  ['running', 'waiting', 'queued'].includes(currentConversation.value?.status || ''),
+)
 const currentStreaming = computed(
   () =>
     chat.streaming &&
@@ -186,7 +189,8 @@ const composerBlocked = computed(
   () =>
     projectBlocked.value ||
     batchParentSelected.value ||
-    chat.updatingConversationProject,
+    chat.updatingConversationProject ||
+    currentConversationBusy.value,
 )
 const selectedProjectStatus = computed(() =>
   selectedProject.value
@@ -509,7 +513,7 @@ async function toggleBatchConversation(conversation: Conversation) {
     return
   }
   expandedBatchIds.value = [...expandedBatchIds.value, conversation.id]
-  await chat.loadConversationChildren(conversation.id)
+  await chat.loadConversationChildren(conversation.id, true)
 }
 
 async function removeConversation(conversation: Conversation) {
@@ -543,7 +547,11 @@ async function removeSelected() {
 
 async function send() {
   const message = input.value
-  if (!message.trim() || chat.uploading || chat.streaming || composerBlocked.value) {
+  if (!message.trim() || chat.uploading || chat.streaming) {
+    return
+  }
+  if (currentConversationBusy.value) {
+    chat.error = t('chat.backgroundRunning')
     return
   }
   if (projectBlocked.value) {
@@ -554,8 +562,7 @@ async function send() {
       : t('chat.projectRequired')
     return
   }
-  if (currentConversationRunning.value) {
-    chat.error = t('chat.backgroundRunning')
+  if (composerBlocked.value) {
     return
   }
   input.value = ''
@@ -1554,9 +1561,9 @@ async function refreshChatPage() {
     const conversationID = chat.currentConversationId
     if (refreshConversationId !== conversationID) {
       refreshConversationId = conversationID
-      wasConversationRunning = currentConversationRunning.value
+      wasConversationRunning = currentConversationBusy.value
     }
-    const isRunning = currentConversationRunning.value || currentStreaming.value
+    const isRunning = currentConversationBusy.value || currentStreaming.value
     const justFinished = wasConversationRunning && !isRunning
     wasConversationRunning = isRunning
     if (!isRunning && !justFinished) {
@@ -1718,6 +1725,7 @@ watch(
     }
     if (current && chat.messages.length === 0 && !current.lastUserMessage) {
       await chat.updateCurrentConversationProject(projectId)
+      await ensureAgentConversations(projectId)
       return
     }
     void ensureAgentConversations(projectId, true)
@@ -1743,6 +1751,13 @@ onMounted(async () => {
     }
   } else if (!conversationId && chat.selectedProjectId) {
     await ensureAgentConversations(chat.selectedProjectId, true)
+  }
+  if (conversationId) {
+    const projectID =
+      currentConversation.value?.projectId ?? chat.selectedProjectId
+    if (projectID) {
+      await ensureAgentConversations(projectID)
+    }
   }
   const scheduleRefresh = () => {
     if (!refreshSchedulerActive) {
@@ -2932,7 +2947,7 @@ onUnmounted(() => {
             maxlength="65536"
             :aria-label="t('chat.placeholder')"
             :placeholder="
-              currentConversationRunning
+              currentConversationBusy
                 ? t('chat.backgroundRunning')
                 : projectUnavailable
                 ? t('chat.projectUnavailable')
@@ -2944,7 +2959,7 @@ onUnmounted(() => {
                     ? t('chat.batchParentHint')
                     : t('chat.placeholder')
             "
-            :disabled="composerBlocked || currentConversationRunning"
+            :disabled="composerBlocked"
             @compositionstart="composerComposing = true"
             @compositionend="composerComposing = false"
             @keydown="onComposerKeydown"
@@ -2953,7 +2968,7 @@ onUnmounted(() => {
           <div class="chat-input-footer">
             <label
               class="composer-icon-button attach-button"
-              :class="{ disabled: composerBlocked || currentConversationRunning || chat.uploading || !chat.currentConversationId }"
+              :class="{ disabled: composerBlocked || chat.uploading || !chat.currentConversationId }"
               :title="chat.uploading ? t('chat.uploading') : t('chat.attach')"
               :aria-label="chat.uploading ? t('chat.uploading') : t('chat.attach')"
               @click="onAttachClick"
@@ -2964,14 +2979,14 @@ onUnmounted(() => {
               <input
                 class="file-input"
                 type="file"
-                :disabled="composerBlocked || currentConversationRunning || chat.uploading || !chat.currentConversationId"
+                :disabled="composerBlocked || chat.uploading || !chat.currentConversationId"
                 @change="onFilePicked"
               />
             </label>
 
             <div class="chat-input-actions">
               <button
-                v-if="currentStreaming || currentConversationRunning"
+                v-if="currentStreaming || currentConversationBusy"
                 class="composer-icon-button danger"
                 type="button"
                 :title="t('chat.stop')"
@@ -2991,7 +3006,7 @@ onUnmounted(() => {
                   chat.streaming ||
                   !input.trim() ||
                   composerBlocked ||
-                  currentConversationRunning
+                  currentConversationBusy
                 "
                 :title="t('chat.send')"
                 :aria-label="t('chat.send')"

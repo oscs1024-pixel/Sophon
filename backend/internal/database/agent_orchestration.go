@@ -17,6 +17,13 @@ const (
 	AgentOrchestrationFailed              = "failed"
 	AgentOrchestrationStopped             = "stopped"
 	AgentOrchestrationErrorModelTransient = "model_transient"
+
+	AgentOrchestrationPauseManual             = "manual"
+	AgentOrchestrationPauseProject            = "project"
+	AgentOrchestrationPauseFastMode           = "fast_mode"
+	AgentOrchestrationPauseServiceInterrupted = "service_interrupted"
+	AgentOrchestrationPauseTransientCanceled  = "transient_canceled"
+	AgentOrchestrationPauseUnrecoverable      = "unrecoverable"
 )
 
 type AgentOrchestration struct {
@@ -34,6 +41,7 @@ type AgentOrchestration struct {
 	Feedback       []string  `json:"feedback"`
 	LastError      string    `json:"lastError"`
 	ErrorKind      string    `json:"errorKind"`
+	PauseKind      string    `json:"pauseKind"`
 	ControlVersion int64     `json:"controlVersion"`
 	LeaseOwner     string    `json:"leaseOwner"`
 	LeaseUntil     time.Time `json:"leaseUntil"`
@@ -45,7 +53,7 @@ type AgentOrchestration struct {
 
 const agentOrchestrationColumns = `conversation_id, project_id, owner_user_id, status, plan_json,
 	phase, agent_mode, run_id, message_id, campaign_id, campaign_task_id, feedback_json,
-	last_error, error_kind, control_version, lease_owner, lease_until, retry_count,
+	last_error, error_kind, pause_kind, control_version, lease_owner, lease_until, retry_count,
 	next_retry_at, started_at, updated_at`
 
 type agentOrchestrationScanner interface {
@@ -71,6 +79,7 @@ func scanAgentOrchestration(scanner agentOrchestrationScanner) (AgentOrchestrati
 		&feedbackJSON,
 		&item.LastError,
 		&item.ErrorKind,
+		&item.PauseKind,
 		&item.ControlVersion,
 		&item.LeaseOwner,
 		&leaseUntil,
@@ -91,6 +100,15 @@ func scanAgentOrchestration(scanner agentOrchestrationScanner) (AgentOrchestrati
 	return item, nil
 }
 
+func AgentOrchestrationPauseRecoverable(kind string) bool {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case AgentOrchestrationPauseServiceInterrupted, AgentOrchestrationPauseTransientCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
 func NormalizeAgentOrchestrationStatus(value string) (string, bool) {
 	switch status := strings.ToLower(strings.TrimSpace(value)); status {
 	case AgentOrchestrationRunning,
@@ -102,6 +120,20 @@ func NormalizeAgentOrchestrationStatus(value string) (string, bool) {
 		return status, true
 	default:
 		return "", false
+	}
+}
+
+func NormalizeAgentOrchestrationPauseKind(value string) string {
+	switch kind := strings.ToLower(strings.TrimSpace(value)); kind {
+	case AgentOrchestrationPauseManual,
+		AgentOrchestrationPauseProject,
+		AgentOrchestrationPauseFastMode,
+		AgentOrchestrationPauseServiceInterrupted,
+		AgentOrchestrationPauseTransientCanceled,
+		AgentOrchestrationPauseUnrecoverable:
+		return kind
+	default:
+		return ""
 	}
 }
 
@@ -128,6 +160,13 @@ func (db *DB) UpsertAgentOrchestration(
 	if item.UpdatedAt.IsZero() {
 		item.UpdatedAt = item.StartedAt
 	}
+	item.PauseKind = NormalizeAgentOrchestrationPauseKind(item.PauseKind)
+	if status == AgentOrchestrationPaused && item.PauseKind == "" {
+		item.PauseKind = AgentOrchestrationPauseManual
+	}
+	if status != AgentOrchestrationPaused {
+		item.PauseKind = ""
+	}
 	feedbackJSON, err := json.Marshal(nonEmptyStrings(item.Feedback))
 	if err != nil {
 		return fmt.Errorf("编码编排纠偏失败: %w", err)
@@ -145,9 +184,9 @@ func (db *DB) UpsertAgentOrchestration(
 		`INSERT INTO agent_orchestrations (
 			conversation_id, project_id, owner_user_id, status, plan_json,
 			phase, agent_mode, run_id, message_id, campaign_id, campaign_task_id, feedback_json,
-			last_error, error_kind, control_version, lease_owner, lease_until, retry_count,
+			last_error, error_kind, pause_kind, control_version, lease_owner, lease_until, retry_count,
 			next_retry_at, started_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(conversation_id) DO UPDATE SET
 			project_id = excluded.project_id,
 			owner_user_id = excluded.owner_user_id,
@@ -162,6 +201,7 @@ func (db *DB) UpsertAgentOrchestration(
 			feedback_json = excluded.feedback_json,
 			last_error = excluded.last_error,
 			error_kind = excluded.error_kind,
+			pause_kind = excluded.pause_kind,
 			control_version = agent_orchestrations.control_version + 1,
 			lease_owner = excluded.lease_owner,
 			lease_until = excluded.lease_until,
@@ -183,6 +223,7 @@ func (db *DB) UpsertAgentOrchestration(
 		string(feedbackJSON),
 		strings.TrimSpace(item.LastError),
 		strings.TrimSpace(item.ErrorKind),
+		item.PauseKind,
 		item.ControlVersion,
 		strings.TrimSpace(item.LeaseOwner),
 		leaseUntil,
@@ -245,6 +286,10 @@ func (db *DB) UpdateAgentOrchestrationState(
 		         WHEN ? = ? THEN ?
 		         ELSE error_kind
 		     END,
+		     pause_kind = CASE
+		         WHEN ? = ? THEN ?
+		         ELSE ''
+		     END,
 		     control_version = control_version + CASE
 		         WHEN ? IN (?, ?) THEN 1
 		         ELSE 0
@@ -269,6 +314,7 @@ func (db *DB) UpdateAgentOrchestrationState(
 		string(feedbackJSON),
 		normalized, AgentOrchestrationRunning, AgentOrchestrationCompleted, AgentOrchestrationFailed,
 		normalized, AgentOrchestrationWaitingModel, AgentOrchestrationErrorModelTransient,
+		normalized, AgentOrchestrationPaused, AgentOrchestrationPauseManual,
 		normalized, AgentOrchestrationPaused, AgentOrchestrationStopped,
 		normalized, AgentOrchestrationPaused, AgentOrchestrationStopped, AgentOrchestrationFailed,
 		AgentOrchestrationCompleted, AgentOrchestrationWaitingModel,
@@ -315,6 +361,7 @@ func (db *DB) UpdateAgentOrchestrationStateExpected(
 		     last_error = ?,
 		     feedback_json = ?,
 		     error_kind = CASE WHEN ? = ? THEN '' ELSE error_kind END,
+		     pause_kind = CASE WHEN ? = ? THEN ? ELSE '' END,
 		     lease_owner = CASE
 		         WHEN ? IN (?, ?, ?, ?) THEN ''
 		         ELSE lease_owner
@@ -333,6 +380,7 @@ func (db *DB) UpdateAgentOrchestrationStateExpected(
 		strings.TrimSpace(lastError),
 		string(feedbackJSON),
 		normalized, AgentOrchestrationRunning,
+		normalized, AgentOrchestrationPaused, AgentOrchestrationPauseManual,
 		normalized, AgentOrchestrationPaused, AgentOrchestrationCompleted, AgentOrchestrationFailed, AgentOrchestrationStopped,
 		normalized, AgentOrchestrationPaused, AgentOrchestrationCompleted, AgentOrchestrationFailed, AgentOrchestrationStopped,
 		normalized, AgentOrchestrationRunning,
@@ -413,9 +461,27 @@ func (db *DB) PauseRunningAgentOrchestration(
 	conversationID string,
 	reason string,
 ) (bool, error) {
+	return db.PauseRunningAgentOrchestrationWithKind(
+		ctx,
+		conversationID,
+		reason,
+		AgentOrchestrationPauseManual,
+	)
+}
+
+func (db *DB) PauseRunningAgentOrchestrationWithKind(
+	ctx context.Context,
+	conversationID string,
+	reason string,
+	pauseKind string,
+) (bool, error) {
 	conversationID = strings.TrimSpace(conversationID)
 	if conversationID == "" {
 		return false, fmt.Errorf("编排会话不能为空")
+	}
+	pauseKind = NormalizeAgentOrchestrationPauseKind(pauseKind)
+	if pauseKind == "" {
+		pauseKind = AgentOrchestrationPauseManual
 	}
 	result, err := db.ExecContext(
 		ctx,
@@ -423,6 +489,7 @@ func (db *DB) PauseRunningAgentOrchestration(
 		 SET status = ?,
 		     last_error = ?,
 		     error_kind = '',
+		     pause_kind = ?,
 		     control_version = control_version + 1,
 		     lease_owner = '',
 		     lease_until = 0,
@@ -432,6 +499,7 @@ func (db *DB) PauseRunningAgentOrchestration(
 		 WHERE conversation_id = ? AND status IN (?, ?, ?)`,
 		AgentOrchestrationPaused,
 		strings.TrimSpace(reason),
+		pauseKind,
 		time.Now().UTC().Unix(),
 		conversationID,
 		AgentOrchestrationRunning,
@@ -458,6 +526,7 @@ func (db *DB) ArmPausedAgentOrchestration(
 		`UPDATE agent_orchestrations
 		 SET status = ?,
 		     error_kind = '',
+		     pause_kind = '',
 		     control_version = control_version + 1,
 		     lease_owner = '',
 		     lease_until = 0,
@@ -481,6 +550,28 @@ func (db *DB) ArmPausedAgentOrchestration(
 		return false, err
 	}
 	return affected > 0, nil
+}
+
+func (db *DB) SetAgentOrchestrationPauseKind(
+	ctx context.Context,
+	conversationID string,
+	pauseKind string,
+) error {
+	pauseKind = NormalizeAgentOrchestrationPauseKind(pauseKind)
+	if pauseKind == "" {
+		pauseKind = AgentOrchestrationPauseManual
+	}
+	_, err := db.ExecContext(
+		ctx,
+		`UPDATE agent_orchestrations
+		 SET pause_kind = ?, updated_at = ?
+		 WHERE conversation_id = ? AND status = ?`,
+		pauseKind,
+		time.Now().UTC().Unix(),
+		strings.TrimSpace(conversationID),
+		AgentOrchestrationPaused,
+	)
+	return err
 }
 
 func (db *DB) ListRecoverableAgentOrchestrations(
@@ -523,13 +614,19 @@ func (db *DB) ListAgentOrchestrationsForSupervision(
 		ctx,
 		`SELECT `+agentOrchestrationColumns+`
 		 FROM agent_orchestrations
-		 WHERE status IN (?, ?, ?)
+		 WHERE (
+		     status IN (?, ?, ?)
+		     OR (status = ? AND pause_kind IN (?, ?))
+		 )
 		   AND next_retry_at <= ?
 		 ORDER BY updated_at ASC
 		 LIMIT ?`,
 		AgentOrchestrationRunning,
 		AgentOrchestrationWaitingModel,
 		AgentOrchestrationFailed,
+		AgentOrchestrationPaused,
+		AgentOrchestrationPauseServiceInterrupted,
+		AgentOrchestrationPauseTransientCanceled,
 		now.UTC().Unix(),
 		limit,
 	)
@@ -546,6 +643,70 @@ func (db *DB) ListAgentOrchestrationsForSupervision(
 		items = append(items, item)
 	}
 	return items, rows.Err()
+}
+
+func (db *DB) HasRecoverableMissionWork(
+	ctx context.Context,
+	projectID string,
+	ownerUserID string,
+	conversationID string,
+) (bool, error) {
+	projectID = strings.TrimSpace(projectID)
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	conversationID = strings.TrimSpace(conversationID)
+	if projectID == "" || ownerUserID == "" || conversationID == "" {
+		return false, nil
+	}
+	var exists int
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT CASE WHEN EXISTS (
+		     SELECT 1
+		     FROM projects project
+		     WHERE project.id = ?
+		       AND project.owner_user_id = ?
+		       AND project.status = 'active'
+		       AND (
+		         EXISTS (
+		           SELECT 1
+		           FROM project_asset_work work
+		           WHERE work.project_id = project.id
+		             AND work.owner_user_id = ?
+		             AND work.authorization_state = 'authorized'
+		             AND work.work_state IN ('queued', 'reopened', 'needs_followup', 'active', 'testing')
+		         )
+		         OR EXISTS (
+		           SELECT 1
+		           FROM project_test_results result
+		           WHERE result.project_id = project.id
+		             AND (
+		               result.origin_conversation_id = ''
+		               OR result.origin_conversation_id = ?
+		             )
+		             AND (
+		               result.status IN ('untested', 'running', 'paused')
+		               OR result.execution_state IN ('open', 'running', 'paused')
+		             )
+		         )
+		         OR EXISTS (
+		           SELECT 1
+		           FROM agent_triggers trigger
+		           WHERE trigger.project_id = project.id
+		             AND trigger.conversation_id = ?
+		             AND trigger.status IN ('pending', 'processing')
+		         )
+		       )
+		   ) THEN 1 ELSE 0 END`,
+		projectID,
+		ownerUserID,
+		ownerUserID,
+		conversationID,
+		conversationID,
+	).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists == 1, nil
 }
 
 func (db *DB) AcquireAgentOrchestrationLease(
@@ -566,7 +727,10 @@ func (db *DB) AcquireAgentOrchestrationLease(
 		 SET lease_owner = ?, lease_until = ?, updated_at = ?
 		 WHERE conversation_id = ?
 		   AND control_version = ?
-		   AND status IN (?, ?, ?)
+		   AND (
+		     status IN (?, ?, ?)
+		     OR (status = ? AND pause_kind IN (?, ?))
+		   )
 		   AND next_retry_at <= ?
 		   AND (lease_owner = '' OR lease_until <= ? OR lease_owner = ?)`,
 		owner,
@@ -577,6 +741,9 @@ func (db *DB) AcquireAgentOrchestrationLease(
 		AgentOrchestrationRunning,
 		AgentOrchestrationWaitingModel,
 		AgentOrchestrationFailed,
+		AgentOrchestrationPaused,
+		AgentOrchestrationPauseServiceInterrupted,
+		AgentOrchestrationPauseTransientCanceled,
 		now.UTC().Unix(),
 		now.UTC().Unix(),
 		owner,
@@ -620,6 +787,7 @@ func (db *DB) StartRecoveredAgentOrchestration(
 		     feedback_json = ?,
 		     last_error = '',
 		     error_kind = '',
+		     pause_kind = '',
 		     lease_owner = ?,
 		     lease_until = ?,
 		     next_retry_at = 0,
@@ -629,7 +797,10 @@ func (db *DB) StartRecoveredAgentOrchestration(
 		   AND control_version = ?
 		   AND lease_owner = ?
 		   AND lease_until > ?
-		   AND status IN (?, ?, ?)`,
+		   AND (
+		     status IN (?, ?, ?)
+		     OR (status = ? AND pause_kind IN (?, ?))
+		   )`,
 		AgentOrchestrationRunning,
 		item.PlanJSON,
 		strings.TrimSpace(item.Phase),
@@ -650,6 +821,9 @@ func (db *DB) StartRecoveredAgentOrchestration(
 		AgentOrchestrationRunning,
 		AgentOrchestrationWaitingModel,
 		AgentOrchestrationFailed,
+		AgentOrchestrationPaused,
+		AgentOrchestrationPauseServiceInterrupted,
+		AgentOrchestrationPauseTransientCanceled,
 	)
 	if err != nil {
 		return false, err

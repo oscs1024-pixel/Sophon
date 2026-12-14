@@ -45,6 +45,23 @@ type PreparedDirectionRequest struct {
 	Direction       PreparedDirection
 }
 
+type ProjectAssetNotClaimableError struct {
+	AssetID   string
+	WorkState string
+	Reason    string
+}
+
+func (e *ProjectAssetNotClaimableError) Error() string {
+	if e == nil {
+		return "资产当前不可领取新意图"
+	}
+	message := fmt.Sprintf("资产 %s 当前状态为 %s，不可领取新意图", e.AssetID, e.WorkState)
+	if reason := strings.TrimSpace(e.Reason); reason != "" {
+		message += "：" + reason
+	}
+	return message
+}
+
 func NewPlanningRegistry(service *Service) *PlanningRegistryService {
 	return &PlanningRegistryService{
 		service:  service,
@@ -58,6 +75,16 @@ func (registry *PlanningRegistryService) CommitPreparedDirection(
 	ctx context.Context,
 	request PreparedDirectionRequest,
 ) (*database.PlanningWriteResult, error) {
+	if registry == nil || registry.service == nil {
+		return nil, fmt.Errorf("PlanningRegistry 不可用")
+	}
+	return registry.commitPreparedDirectionDirect(ctx, request)
+}
+
+func (registry *PlanningRegistryService) commitPreparedDirectionDirect(
+	ctx context.Context,
+	request PreparedDirectionRequest,
+) (*database.PlanningWriteResult, error) {
 	if registry == nil || registry.service == nil || registry.service.db == nil {
 		return nil, fmt.Errorf("PlanningRegistry 不可用")
 	}
@@ -66,6 +93,9 @@ func (registry *PlanningRegistryService) CommitPreparedDirection(
 	request.LeaseOwner = strings.TrimSpace(request.LeaseOwner)
 	if request.ProjectID == "" {
 		return nil, fmt.Errorf("PreparedDirection project_id 不能为空")
+	}
+	if err := registry.ensurePreparedDirectionAssetClaimable(ctx, request); err != nil {
+		return nil, err
 	}
 	if request.ScopeKey != "" || request.LeaseOwner != "" {
 		if request.ScopeKey == "" || request.LeaseOwner == "" {
@@ -96,9 +126,64 @@ func (registry *PlanningRegistryService) CommitPreparedDirection(
 	if err != nil {
 		return nil, err
 	}
+	if err := registry.ensurePreparedDirectionAssetClaimable(ctx, request); err != nil {
+		registry.service.markCoordinatedHypothesisState(
+			ctx,
+			*saved,
+			database.ProjectExecutionBlocked,
+			database.ProjectOutcomeUnknown,
+			"asset_closed_before_intent_commit",
+			err.Error(),
+			"",
+		)
+		return nil, err
+	}
 	return &database.PlanningWriteResult{
 		Hypothesis: *saved,
 	}, nil
+}
+
+func (registry *PlanningRegistryService) ensurePreparedDirectionAssetClaimable(
+	ctx context.Context,
+	request PreparedDirectionRequest,
+) error {
+	if registry == nil || registry.service == nil || registry.service.db == nil {
+		return fmt.Errorf("PlanningRegistry 不可用")
+	}
+	assetID := strings.TrimSpace(request.Direction.AssetID)
+	if assetID == "" {
+		return nil
+	}
+	ownerUserID, err := registry.service.db.GetProjectOwnerUserID(ctx, request.ProjectID)
+	if err != nil {
+		return fmt.Errorf("读取项目所有者失败: %w", err)
+	}
+	work, err := registry.service.db.GetProjectAssetWork(
+		ctx,
+		request.ProjectID,
+		ownerUserID,
+		assetID,
+	)
+	if err != nil {
+		return fmt.Errorf("读取资产工作状态失败: %w", err)
+	}
+	if work == nil {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(work.WorkState)) {
+	case database.AssetWorkActive,
+		database.AssetWorkTesting,
+		database.AssetWorkNeedsFollowup,
+		database.AssetWorkQueued,
+		database.AssetWorkReopened:
+		return nil
+	default:
+		return &ProjectAssetNotClaimableError{
+			AssetID:   assetID,
+			WorkState: work.WorkState,
+			Reason:    work.StateReason,
+		}
+	}
 }
 
 func (registry *PlanningRegistryService) BuildBrief(
@@ -173,12 +258,25 @@ func (registry *PlanningRegistryService) SubmitDecision(
 		if briefErr != nil {
 			return nil, fmt.Errorf("校验 PlanningBrief 版本失败: %w", briefErr)
 		}
-		if current.Scope.StateVersion != stateVersion {
+		if conflict, message := planningStateVersionConflict(
+			stateVersion,
+			current.Scope.StateVersion,
+			request.Decision.Disposition,
+		); conflict {
 			return &planning.PlanningRegistrationResult{
 				Status:         planning.RegistrationRejected,
 				CurrentVersion: request.Control.ExpectedVersion,
-				Message:        "planning_brief_state_changed: 请重新读取 PlanningBrief 后再提交",
+				Message:        message,
 			}, nil
+		}
+		if currentVersion, versionErr := registry.service.db.GetPlanningVersion(
+			ctx,
+			request.Scope.ProjectID,
+			request.Control.ScopeKey,
+		); versionErr == nil {
+			// 普通 Fact/Outcome 仍可能推进底层 planning version；语义 barrier
+			// 未变化时刷新租约期望值，实际并发方向冲突仍由 barrier 与租约 owner 校验。
+			request.Control.ExpectedVersion = currentVersion
 		}
 	}
 
@@ -202,6 +300,11 @@ func (registry *PlanningRegistryService) SubmitDecision(
 	)
 	if err != nil {
 		return nil, err
+	}
+	if assetID != "" && !isAuditWorkProfile(profile) && len(request.Decision.CandidateDirections) > 1 {
+		return nil, fmt.Errorf(
+			"Web 资产每次 PlanningDecision 只能提交 1 个 candidate_direction；请只派当前最有价值的一步，其余方向等待本轮 Fact 写回后重新规划",
+		)
 	}
 	compiled, err := registry.compiler.Compile(ctx, planning.CompileRequest{
 		UserID:           request.UserID,
@@ -350,7 +453,9 @@ func (registry *PlanningRegistryService) SubmitDecision(
 		registry.service.syncProjectGraph(registryCtx, project.ID, request.UserID)
 		if handle := registry.service.orchestrationFor(request.ConversationID); handle != nil {
 			handle.signalWorkers()
-			handle.signalPlanner()
+			if !isPlannerSubagentContext(registryCtx) {
+				handle.signalPlanner()
+			}
 		}
 	}
 	result.Status = aggregatePlanningRegistrationStatus(result)
@@ -365,6 +470,33 @@ func (registry *PlanningRegistryService) SubmitDecision(
 	registry.refreshCurrentVersion(registryCtx, request, result)
 	registry.auditSubmission(registryCtx, request, result)
 	return result, nil
+}
+
+func planningStateVersionConflict(
+	submitted string,
+	current string,
+	disposition planning.Disposition,
+) (bool, string) {
+	submitted = strings.TrimSpace(submitted)
+	current = strings.TrimSpace(current)
+	if submitted == "" || submitted == current {
+		return false, ""
+	}
+	submittedBarrier, submittedFull, submittedEncoded := splitPlanningStateVersion(submitted)
+	currentBarrier, currentFull, currentEncoded := splitPlanningStateVersion(current)
+	if !submittedEncoded || !currentEncoded {
+		return true, "planning_brief_state_changed: 请重新读取 PlanningBrief 后再提交"
+	}
+	if submittedFull == currentFull {
+		return false, ""
+	}
+	if submittedBarrier != currentBarrier {
+		return true, "planning_brief_state_changed: Goal、约束、资产状态、预算或并行规划状态已变化，请重新读取 PlanningBrief 后再提交"
+	}
+	if disposition == planning.DispositionComplete {
+		return true, "planning_brief_state_changed: complete 决策必须基于最新完整 PlanningBrief，请重新读取后再提交"
+	}
+	return false, ""
 }
 
 func (registry *PlanningRegistryService) compileSettings(
@@ -937,11 +1069,26 @@ func (registry *PlanningRegistryService) dependenciesReady(
 	requires []string,
 ) (bool, []string) {
 	missing := make([]string, 0)
-	for _, key := range normalizeBriefStrings(requires) {
-		fact, err := registry.service.db.GetProjectFactByKey(ctx, projectID, assetID, key)
+	for _, raw := range normalizeBriefStrings(requires) {
+		ref, err := database.ParseProjectFactDependencyRef(raw)
+		if err != nil {
+			missing = append(missing, raw)
+			continue
+		}
+		ref = ref.WithDefaultAsset(assetID)
+		factAssetID := ref.AssetID
+		if ref.Scope == database.ProjectFactDependencyScopeProject {
+			factAssetID = ""
+		}
+		fact, err := registry.service.db.GetProjectFactByKey(
+			ctx,
+			projectID,
+			factAssetID,
+			ref.FactKey,
+		)
 		if err != nil || fact == nil ||
 			database.ProjectFactLifecycleStatus(*fact) != database.ProjectFactLifecycleConfirmed {
-			missing = append(missing, key)
+			missing = append(missing, ref.String())
 		}
 	}
 	return len(missing) == 0, missing

@@ -276,6 +276,12 @@ func New(cfg config.Config) (*App, error) {
 		if reconciled > 0 {
 			log.Printf("reconcile project intent statuses: 已修复 %d 条意图状态", reconciled)
 		}
+		reconciledSessions, err := db.ReconcileWorkerAgentSessionTerminalStatuses(recoveryCtx)
+		if err != nil {
+			log.Printf("reconcile worker agent sessions: %v", err)
+		} else if reconciledSessions > 0 {
+			log.Printf("reconcile worker agent sessions: 已修复 %d 条 Worker 会话状态", reconciledSessions)
+		}
 	}()
 	taskManager := task.NewManagerWithLimit(cfg.AgentMaxConcurrentSessions)
 	storageService := storagepkg.NewService(db, cfg.Storage, cfg.DataDir)
@@ -452,8 +458,6 @@ func New(cfg config.Config) (*App, error) {
 	protected.POST("/workspace/batch-delete", workspaceHandler.BatchDelete)
 
 	protected.POST("/projects", businessHandler.CreateProject)
-	protected.POST("/projects/batch", businessHandler.CreateProjectsBatch)
-	protected.POST("/projects/batch-start", chatHandler.StartProjectsBatch)
 	protected.GET("/projects", businessHandler.ListProjects)
 	protected.POST("/projects/batch-delete", projectHandler.BatchDeleteProjects)
 	protected.GET("/projects/:id", businessHandler.GetProject)
@@ -775,7 +779,7 @@ func (a *App) Run(ctx context.Context) error {
 		a.agent.StartOrchestrationSupervisor(runCtx)
 		a.agent.StartVulnerabilityDraftWorker(runCtx)
 		a.agent.StartBackgroundUpdateWorker(runCtx)
-		a.agent.StartAssetHTTPTriageWorker(runCtx)
+		a.agent.StartAssetGuardianWorker(runCtx)
 		a.agent.StartAssetScreenshotWorker(runCtx)
 	}
 
@@ -817,7 +821,7 @@ func (a *App) Run(ctx context.Context) error {
 		if err := a.agent.WaitForBackgroundUpdateWorker(waitCtx); err != nil {
 			log.Printf("shutdown: 后台进展 Worker 等待超时: %v", err)
 		}
-		if err := a.agent.WaitForAssetHTTPTriageWorker(waitCtx); err != nil {
+		if err := a.agent.WaitForAssetGuardianWorker(waitCtx); err != nil {
 			log.Printf("shutdown: 资产 HTTP Triage Worker 等待超时: %v", err)
 		}
 		if err := a.agent.WaitForAssetScreenshotWorker(waitCtx); err != nil {

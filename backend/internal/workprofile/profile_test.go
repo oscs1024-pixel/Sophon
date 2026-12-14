@@ -78,6 +78,46 @@ func TestRegistryResolveRuntimeBudgetIndependentFromFeatureFlag(t *testing.T) {
 	}
 }
 
+func TestLoadWithBudgetOverrides(t *testing.T) {
+	minutes := 240
+	active := 6
+	workerCalls := 900
+	registry, err := LoadWithBudgetOverrides(false, map[string]BudgetOverride{
+		WebPentest: {
+			Minutes:          &minutes,
+			ActiveHypotheses: &active,
+		},
+		SourceAudit: {
+			WorkerToolCalls: &workerCalls,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	web, ok := registry.Get(WebPentest)
+	if !ok || web.Budget.Minutes != 240 || web.Budget.ActiveHypotheses != 6 {
+		t.Fatalf("Web 场景预算覆盖失败: %+v", web.Budget)
+	}
+	source, ok := registry.Get(SourceAudit)
+	if !ok || source.Budget.WorkerToolCalls != 900 {
+		t.Fatalf("源码审计场景预算覆盖失败: %+v", source.Budget)
+	}
+	if source.Budget.Minutes != 0 || source.Budget.Hypotheses != 0 {
+		t.Fatalf("未覆盖字段应保持原值: %+v", source.Budget)
+	}
+	if _, err := LoadWithBudgetOverrides(false, map[string]BudgetOverride{
+		"unknown": {Minutes: &minutes},
+	}); err == nil {
+		t.Fatal("未知场景预算应被拒绝")
+	}
+	negative := -1
+	if _, err := LoadWithBudgetOverrides(false, map[string]BudgetOverride{
+		WebPentest: {Minutes: &negative},
+	}); err == nil {
+		t.Fatal("负数场景预算应被拒绝")
+	}
+}
+
 func TestRegistryDeniesCrossProfileTools(t *testing.T) {
 	enabled, err := Load(true)
 	if err != nil {

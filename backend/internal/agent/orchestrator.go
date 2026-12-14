@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"strings"
-	"sync"
 	"time"
 
 	"sophon/internal/database"
@@ -25,6 +24,7 @@ const (
 	orchestrationLeaseTTL           = 90 * time.Second
 	orchestrationLeaseRenew         = 10 * time.Second
 	orchestrationSupervisionTimeout = 20 * time.Second
+	orchestrationStartWait          = 5 * time.Second
 )
 
 var errOrchestrationLeaseLost = errors.New("编排租约已失效或控制权已变更")
@@ -41,290 +41,6 @@ func (s *Service) orchestrationOwnerID() string {
 	return strings.TrimSpace(s.orchestrationOwner)
 }
 
-type backgroundOrchestration struct {
-	mu             sync.Mutex
-	cancel         context.CancelFunc
-	status         string
-	feedback       []string
-	lastError      string
-	projectID      string
-	controlVersion int64
-	leaseOwner     string
-	startedAt      time.Time
-	updatedAt      time.Time
-	persist        orchestrationPersistFunc
-	plannerWake    chan struct{}
-	workerWake     chan struct{}
-	drainWake      chan struct{}
-	done           chan struct{}
-	doneOnce       sync.Once
-	draining       bool
-}
-
-type orchestrationPersistFunc func(status string, lastError string, feedback []string)
-
-func newBackgroundOrchestration(
-	cancel context.CancelFunc,
-	persist ...orchestrationPersistFunc,
-) *backgroundOrchestration {
-	now := time.Now().UTC()
-	handle := &backgroundOrchestration{
-		cancel:      cancel,
-		status:      database.AgentOrchestrationRunning,
-		startedAt:   now,
-		updatedAt:   now,
-		plannerWake: make(chan struct{}, 1),
-		workerWake:  make(chan struct{}, 1),
-		drainWake:   make(chan struct{}, 1),
-		done:        make(chan struct{}),
-	}
-	if len(persist) > 0 {
-		handle.persist = persist[0]
-	}
-	return handle
-}
-
-func (o *backgroundOrchestration) markDone() {
-	if o == nil {
-		return
-	}
-	o.doneOnce.Do(func() {
-		o.mu.Lock()
-		done := o.done
-		o.mu.Unlock()
-		if done != nil {
-			close(done)
-		}
-	})
-}
-
-func (o *backgroundOrchestration) waitDone(ctx context.Context) error {
-	if o == nil {
-		return nil
-	}
-	o.mu.Lock()
-	done := o.done
-	o.mu.Unlock()
-	if done == nil {
-		return nil
-	}
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (o *backgroundOrchestration) signalPlanner() {
-	if o == nil {
-		return
-	}
-	o.mu.Lock()
-	wake := o.plannerWake
-	o.mu.Unlock()
-	if wake == nil {
-		return
-	}
-	select {
-	case wake <- struct{}{}:
-	default:
-	}
-}
-
-func (o *backgroundOrchestration) signalWorkers() {
-	if o == nil {
-		return
-	}
-	o.mu.Lock()
-	wake := o.workerWake
-	o.mu.Unlock()
-	if wake == nil {
-		return
-	}
-	select {
-	case wake <- struct{}{}:
-	default:
-	}
-}
-
-func (s *Service) WakeProjectOrchestrations(projectID string) int {
-	projectID = strings.TrimSpace(projectID)
-	if s == nil || projectID == "" {
-		return 0
-	}
-	s.orchestrationMu.Lock()
-	handles := make([]*backgroundOrchestration, 0)
-	for _, handle := range s.orchestrations {
-		if handle == nil {
-			continue
-		}
-		handle.mu.Lock()
-		matches := handle.projectID == projectID &&
-			handle.status == database.AgentOrchestrationRunning
-		handle.mu.Unlock()
-		if matches {
-			handles = append(handles, handle)
-		}
-	}
-	s.orchestrationMu.Unlock()
-	for _, handle := range handles {
-		handle.signalPlanner()
-		handle.signalWorkers()
-	}
-	return len(handles)
-}
-
-func (o *backgroundOrchestration) plannerChannel() <-chan struct{} {
-	if o == nil {
-		return nil
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.plannerWake
-}
-
-func (o *backgroundOrchestration) workerChannel() <-chan struct{} {
-	if o == nil {
-		return nil
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.workerWake
-}
-
-func (o *backgroundOrchestration) beginDrain() {
-	if o == nil {
-		return
-	}
-	o.mu.Lock()
-	if o.draining {
-		o.mu.Unlock()
-		return
-	}
-	o.draining = true
-	wake := o.drainWake
-	o.mu.Unlock()
-	if wake == nil {
-		return
-	}
-	select {
-	case wake <- struct{}{}:
-	default:
-	}
-}
-
-func (o *backgroundOrchestration) isDraining() bool {
-	if o == nil {
-		return false
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.draining
-}
-
-func (o *backgroundOrchestration) drainChannel() <-chan struct{} {
-	if o == nil {
-		return nil
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return o.drainWake
-}
-
-func (o *backgroundOrchestration) setStatus(status string, err error) {
-	o.updateStatus(status, err, true)
-}
-
-func (o *backgroundOrchestration) setStatusLocal(status string, err error) {
-	o.updateStatus(status, err, false)
-}
-
-func (o *backgroundOrchestration) updateStatus(status string, err error, persistStatus bool) {
-	if o == nil {
-		return
-	}
-	o.mu.Lock()
-	o.status = status
-	o.updatedAt = time.Now().UTC()
-	if err != nil {
-		o.lastError = err.Error()
-	} else {
-		o.lastError = ""
-	}
-	lastError := o.lastError
-	feedback := append([]string(nil), o.feedback...)
-	persist := o.persist
-	o.mu.Unlock()
-	if persistStatus && persist != nil {
-		persist(status, lastError, feedback)
-	}
-}
-
-func (o *backgroundOrchestration) addFeedback(message string) {
-	if o == nil {
-		return
-	}
-	message = strings.TrimSpace(message)
-	if message == "" {
-		return
-	}
-	o.mu.Lock()
-	o.feedback = append(o.feedback, message)
-	o.updatedAt = time.Now().UTC()
-	feedback := append([]string(nil), o.feedback...)
-	status := o.status
-	lastError := o.lastError
-	persist := o.persist
-	o.mu.Unlock()
-	if persist != nil {
-		persist(status, lastError, feedback)
-	}
-}
-
-func (o *backgroundOrchestration) takeFeedback() []string {
-	if o == nil {
-		return nil
-	}
-	o.mu.Lock()
-	items := append([]string(nil), o.feedback...)
-	o.feedback = nil
-	status := o.status
-	lastError := o.lastError
-	persist := o.persist
-	o.mu.Unlock()
-	if persist != nil {
-		persist(status, lastError, nil)
-	}
-	return items
-}
-
-func (o *backgroundOrchestration) snapshot() map[string]interface{} {
-	if o == nil {
-		return map[string]interface{}{"status": "idle"}
-	}
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	return map[string]interface{}{
-		"status":    o.status,
-		"lastError": o.lastError,
-		"feedback":  len(o.feedback),
-		"draining":  o.draining,
-		"startedAt": o.startedAt,
-		"updatedAt": o.updatedAt,
-	}
-}
-
-func (s *Service) orchestrationFor(conversationID string) *backgroundOrchestration {
-	if s == nil || strings.TrimSpace(conversationID) == "" {
-		return nil
-	}
-	s.orchestrationMu.Lock()
-	defer s.orchestrationMu.Unlock()
-	return s.orchestrations[conversationID]
-}
-
-// StopConversationOrchestration 停止并等待已删除会话的内存编排退出，项目任务由数据库接管。
 func (s *Service) StopConversationOrchestration(
 	ctx context.Context,
 	conversationID string,
@@ -342,7 +58,6 @@ func (s *Service) StopConversationOrchestration(
 	if handle == nil {
 		return false, nil
 	}
-	status, _ := handle.snapshot()["status"].(string)
 	handle.setStatusLocal(database.AgentOrchestrationStopped, nil)
 	handle.mu.Lock()
 	cancel := handle.cancel
@@ -350,7 +65,7 @@ func (s *Service) StopConversationOrchestration(
 	if cancel != nil {
 		cancel()
 	}
-	if status == database.AgentOrchestrationRunning {
+	if handle.wasLaunched() {
 		if err := handle.waitDone(ctx); err != nil {
 			s.orchestrationMu.Lock()
 			if s.orchestrations == nil {
@@ -382,7 +97,9 @@ func (s *Service) reviveCoordinatedRuntime(ctx context.Context) error {
 	if handle := s.orchestrationFor(conversationID); handle != nil {
 		status, _ := handle.snapshot()["status"].(string)
 		if status == database.AgentOrchestrationRunning {
-			handle.signalPlanner()
+			if !isPlannerSubagentContext(ctx) {
+				handle.signalPlanner()
+			}
 			handle.signalWorkers()
 			return nil
 		}
@@ -428,7 +145,7 @@ func (s *Service) switchCoordinatedAssetFocus(
 			return nil
 		}
 	}
-	active, err := s.db.GetActiveProjectAssetWorkForConversation(
+	activeWorks, err := s.db.ListActiveProjectAssetWorksForConversation(
 		ctx,
 		projectID,
 		ownerUserID,
@@ -437,11 +154,57 @@ func (s *Service) switchCoordinatedAssetFocus(
 	if err != nil {
 		return err
 	}
-	if active != nil &&
-		active.LeaseOwner != coordinatedAssetLeaseOwner(ctx, conversationID) {
-		return fmt.Errorf("资产焦点由其他运行持有，不能跨 run 切换")
+	leaseOwner := coordinatedAssetLeaseOwner(ctx, conversationID)
+	for _, active := range activeWorks {
+		if active.LeaseOwner != leaseOwner {
+			return fmt.Errorf("资产焦点由其他运行持有，不能跨 run 切换")
+		}
 	}
-	if active != nil && active.AssetID == assetID {
+	releaseOtherWorks := func(exceptAssetID string) error {
+		for _, active := range activeWorks {
+			if active.AssetID == exceptAssetID {
+				continue
+			}
+			s.PauseAssetWorkers(projectID, active.AssetID, reason)
+			if _, pauseErr := s.db.PauseRunningProjectHypothesesForConversationAsset(
+				ctx,
+				projectID,
+				conversationID,
+				active.AssetID,
+				database.ProjectHypothesisPrioritySwitchPrefix+reason,
+			); pauseErr != nil {
+				return fmt.Errorf("暂停非优先资产运行中假设失败: %w", pauseErr)
+			}
+			if releaseErr := s.db.ReleaseProjectAssetWork(
+				ctx,
+				projectID,
+				ownerUserID,
+				active.AssetID,
+				conversationID,
+				active.LeaseOwner,
+				database.AssetWorkQueued,
+				reason,
+			); releaseErr != nil {
+				return fmt.Errorf("释放非优先资产租约失败: %w", releaseErr)
+			}
+			s.auditAssetWork(ctx, "asset_work.priority_release", active.AssetID, reason)
+		}
+		return nil
+	}
+	targetActive := false
+	for _, active := range activeWorks {
+		if active.AssetID == assetID {
+			targetActive = true
+			break
+		}
+	}
+	if targetActive {
+		if err := releaseOtherWorks(assetID); err != nil {
+			return err
+		}
+		if handle != nil {
+			handle.setPrimaryAsset(assetID)
+		}
 		if _, err := s.db.ResumePriorityPausedProjectHypothesesForAsset(
 			ctx,
 			projectID,
@@ -456,13 +219,9 @@ func (s *Service) switchCoordinatedAssetFocus(
 		}
 		return nil
 	}
-	leaseOwner := conversationID
-	if runID := strings.TrimSpace(execctx.RunID(ctx)); runID != "" {
-		leaseOwner += ":" + runID
-	}
 	fromAssetID := ""
-	if active != nil {
-		fromAssetID = active.AssetID
+	if len(activeWorks) > 0 {
+		fromAssetID = activeWorks[0].AssetID
 	}
 	claimed, pausedTests, err := s.db.SwitchProjectAssetFocus(
 		ctx,
@@ -478,9 +237,24 @@ func (s *Service) switchCoordinatedAssetFocus(
 	if err != nil {
 		return fmt.Errorf("切换优先资产失败: %w", err)
 	}
+	if handle != nil {
+		handle.setPrimaryAsset(claimed.AssetID)
+	}
 	if fromAssetID != "" {
-		s.PauseAssetWorkers(projectID, fromAssetID)
+		s.PauseAssetWorkers(
+			projectID,
+			fromAssetID,
+			fmt.Sprintf(
+				"优先资产从 %s 切换到 %s：%s",
+				fromAssetID,
+				claimed.AssetID,
+				reason,
+			),
+		)
 		s.auditAssetWork(ctx, "asset_work.priority_release", fromAssetID, reason)
+	}
+	if err := releaseOtherWorks(fromAssetID); err != nil {
+		return err
 	}
 	if _, err := s.db.ResumePriorityPausedProjectHypothesesForAsset(
 		ctx,
@@ -526,11 +300,14 @@ func (s *Service) startNewBackgroundOrchestration(
 	if conversationID == "" || projectID == "" || ownerUserID == "" {
 		return fmt.Errorf("后台编排缺少会话、项目或用户上下文")
 	}
+	s.orchestrationStartMu.Lock()
+	defer s.orchestrationStartMu.Unlock()
 	s.orchestrationMu.Lock()
 	if s.orchestrations == nil {
 		s.orchestrations = map[string]*backgroundOrchestration{}
 	}
-	if existing := s.orchestrations[conversationID]; existing != nil {
+	existing := s.orchestrations[conversationID]
+	if existing != nil {
 		snapshot := existing.snapshot()
 		if snapshot["status"] == "running" {
 			s.orchestrationMu.Unlock()
@@ -538,6 +315,16 @@ func (s *Service) startNewBackgroundOrchestration(
 		}
 		initialFeedback = append(initialFeedback, existing.takeFeedback()...)
 	}
+	s.orchestrationMu.Unlock()
+	if existing != nil {
+		stopCtx, stopCancel := context.WithTimeout(parent, orchestrationStartWait)
+		_, stopErr := s.StopConversationOrchestration(stopCtx, conversationID)
+		stopCancel()
+		if stopErr != nil {
+			return fmt.Errorf("等待旧后台编排退出失败: %w", stopErr)
+		}
+	}
+	s.orchestrationMu.Lock()
 	s.resetLLMCircuit()
 	ctx, cancel := context.WithCancel(context.Background())
 	planJSON, err := marshalPersistedMissionPlan(execution.Plan)
@@ -730,6 +517,7 @@ func (s *Service) launchPreparedBackgroundOrchestration(
 		}
 	}()
 
+	handle.markLaunched()
 	go func() {
 		defer handle.markDone()
 		defer func() {
@@ -883,6 +671,61 @@ func isTransientOrchestrationRecoveryError(err error) bool {
 	return false
 }
 
+func orchestrationPauseRecoverable(record database.AgentOrchestration) bool {
+	if database.AgentOrchestrationPauseRecoverable(record.PauseKind) {
+		return true
+	}
+	pauseKind := strings.TrimSpace(record.PauseKind)
+	if pauseKind != "" && pauseKind != database.AgentOrchestrationPauseManual {
+		return false
+	}
+	lastError := strings.TrimSpace(record.LastError)
+	for _, manualMarker := range []string{
+		"用户暂停",
+		"用户停止",
+		projectPauseReasonPrefix,
+		"Fast 模式",
+	} {
+		if manualMarker != "" && strings.Contains(lastError, manualMarker) {
+			return false
+		}
+	}
+	// 兼容升级前没有 pause_kind，以及中间版本误写为 manual 的暂停记录。
+	return isRecoverableOrchestrationModelError(errors.New(lastError))
+}
+
+func (s *Service) restoreRecoverableMissionForOrchestration(
+	ctx context.Context,
+	record database.AgentOrchestration,
+) error {
+	mission, err := s.db.GetMissionForProject(
+		ctx,
+		record.ProjectID,
+		record.OwnerUserID,
+	)
+	if err != nil || mission == nil ||
+		mission.Status != database.MissionStatusWaitingResource {
+		return err
+	}
+	modelErr := errors.New(mission.WaitingReason)
+	if !isRecoverableOrchestrationModelError(modelErr) {
+		return nil
+	}
+	role := llmCircuitRoleForOrchestration(mission.WaitingReason)
+	if err := s.checkLLMCircuitForRole(role); err != nil {
+		return err
+	}
+	_, err = s.db.TransitionMissionStatus(
+		ctx,
+		mission.ID,
+		record.OwnerUserID,
+		database.MissionStatusActive,
+		"",
+		mission.Version,
+	)
+	return err
+}
+
 func (s *Service) tryRecoverOrchestration(
 	ctx context.Context,
 	record database.AgentOrchestration,
@@ -970,8 +813,24 @@ func (s *Service) RecoverBackgroundOrchestrations(ctx context.Context) (int, err
 	var firstErr error
 	for _, record := range records {
 		if strings.EqualFold(record.Status, database.AgentOrchestrationPaused) {
-			s.restorePausedOrchestration(record)
-			recovered++
+			if !orchestrationPauseRecoverable(record) {
+				s.restorePausedOrchestration(record)
+				recovered++
+				continue
+			}
+			if !database.AgentOrchestrationPauseRecoverable(record.PauseKind) {
+				record.PauseKind = database.AgentOrchestrationPauseTransientCanceled
+				_ = s.db.SetAgentOrchestrationPauseKind(
+					ctx,
+					record.ConversationID,
+					record.PauseKind,
+				)
+			}
+		}
+		if err := s.restoreRecoverableMissionForOrchestration(ctx, record); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
 			continue
 		}
 		if active >= maxRunning {
@@ -1094,62 +953,87 @@ func (s *Service) superviseOrchestrations(ctx context.Context) {
 			continue
 		}
 		handle := s.orchestrationFor(record.ConversationID)
+		recoverablePaused := record.Status == database.AgentOrchestrationPaused &&
+			orchestrationPauseRecoverable(record)
 		if handle != nil {
 			current, _ := handle.snapshot()["status"].(string)
 			switch current {
 			case database.AgentOrchestrationRunning:
+				activeAssets, activeErr := s.db.ListActiveProjectAssetWorksForConversation(
+					cycleCtx,
+					record.ProjectID,
+					record.OwnerUserID,
+					record.ConversationID,
+				)
+				if activeErr == nil && len(activeAssets) == 0 {
+					log.Printf(
+						"agent supervisor: 运行中编排没有活动资产，重新唤醒 Worker Pool conversation=%s project=%s",
+						record.ConversationID,
+						record.ProjectID,
+					)
+					handle.signalPlanner()
+					handle.signalWorkers()
+				}
 				continue
 			case database.AgentOrchestrationPaused, database.AgentOrchestrationStopped:
-				_, _ = s.db.PauseRunningAgentOrchestration(
-					cycleCtx,
-					record.ConversationID,
-					"本地人工控制状态优先，监督器不恢复",
-				)
-				continue
+				if !recoverablePaused {
+					_, _ = s.db.PauseRunningAgentOrchestration(
+						cycleCtx,
+						record.ConversationID,
+						"本地人工控制状态优先，监督器不恢复",
+					)
+					continue
+				}
 			}
 		}
 		switch status {
 		case database.AgentOrchestrationRunning:
 		case database.AgentOrchestrationWaitingModel:
-			if err := s.checkLLMCircuit(); err != nil {
+			role := llmCircuitRoleForOrchestration(record.LastError)
+			if err := s.checkLLMCircuitForRole(role); err != nil {
+				continue
+			}
+			if err := s.restoreRecoverableMissionForOrchestration(cycleCtx, record); err != nil {
 				continue
 			}
 		case database.AgentOrchestrationFailed:
-			failureErr := errors.New(record.LastError)
-			if record.ErrorKind != database.AgentOrchestrationErrorModelTransient &&
-				!isRecoverableOrchestrationModelError(failureErr) {
-				continue
-			}
-			owner := s.orchestrationOwnerID()
-			leaseUntil := now.Add(orchestrationLeaseTTL)
-			acquired, acquireErr := s.db.AcquireAgentOrchestrationLease(
+			recoverableWork, workErr := s.db.HasRecoverableMissionWork(
 				cycleCtx,
+				record.ProjectID,
+				record.OwnerUserID,
 				record.ConversationID,
-				owner,
-				record.ControlVersion,
-				now,
-				leaseUntil,
 			)
-			if acquireErr != nil || !acquired {
-				continue
-			}
-			changed, waitErr := s.db.WaitAgentOrchestrationForModel(
-				cycleCtx,
-				record.ConversationID,
-				record.ControlVersion,
-				record.LastError,
-				record.Feedback,
-			)
-			if waitErr == nil && changed {
-				s.auditOrchestrationSupervisor(
-					cycleCtx,
-					record,
-					"agent.orchestration.supervisor_wait",
-					"success",
-					"历史失败编排转为模型等待态",
+			if workErr != nil {
+				log.Printf(
+					"agent supervisor: 检查可恢复工作失败 conversation=%s: %v",
+					record.ConversationID,
+					workErr,
 				)
+				continue
 			}
-			continue
+			if !recoverableWork {
+				continue
+			}
+		case database.AgentOrchestrationPaused:
+			if !recoverablePaused {
+				continue
+			}
+			if err := s.restoreRecoverableMissionForOrchestration(cycleCtx, record); err != nil {
+				continue
+			}
+			if err := s.restorePausedWorkForConversation(
+				cycleCtx,
+				record.ProjectID,
+				record.ConversationID,
+				record.RunID,
+			); err != nil {
+				log.Printf(
+					"agent supervisor: 恢复可重试暂停任务失败 conversation=%s: %v",
+					record.ConversationID,
+					err,
+				)
+				continue
+			}
 		default:
 			continue
 		}
@@ -1321,6 +1205,11 @@ func (s *Service) pauseUnrecoverableOrchestration(
 	if err != nil || !changed {
 		return false
 	}
+	_ = s.db.SetAgentOrchestrationPauseKind(
+		ctx,
+		record.ConversationID,
+		database.AgentOrchestrationPauseUnrecoverable,
+	)
 	record.Status = database.AgentOrchestrationPaused
 	record.LastError = message
 	s.restorePausedOrchestration(record)
@@ -1439,6 +1328,7 @@ func (s *Service) controlOrchestration(
 			return nil, fmt.Errorf("当前没有运行中的后台编排")
 		}
 		projectID := strings.TrimSpace(execctx.ProjectID(ctx))
+		s.PauseConversationWorkers(conversationID, "用户暂停后台编排")
 		if projectID != "" {
 			_, _ = s.db.PauseRunningProjectHypothesesForConversation(
 				ctx,
@@ -1469,20 +1359,23 @@ func (s *Service) controlOrchestration(
 		if !ok || !execution.Plan.Coordinated {
 			return nil, fmt.Errorf("当前会话没有可恢复的协调任务")
 		}
-		if err := s.startBackgroundOrchestration(
-			ctx,
-			execution,
-			strings.TrimSpace(execctx.ProjectID(ctx)),
-		); err != nil {
-			return nil, err
-		}
 		projectID := strings.TrimSpace(execctx.ProjectID(ctx))
 		if projectID != "" {
-			_, _ = s.db.ResumePausedProjectHypothesesForConversation(
+			if err := s.restorePausedWorkForConversation(
 				ctx,
 				projectID,
 				conversationID,
-			)
+				execctx.RunID(ctx),
+			); err != nil {
+				return nil, err
+			}
+		}
+		if err := s.startBackgroundOrchestration(
+			ctx,
+			execution,
+			projectID,
+		); err != nil {
+			return nil, err
 		}
 		if activeHandle := s.orchestrationFor(conversationID); activeHandle != nil {
 			activeHandle.signalPlanner()
@@ -1494,13 +1387,6 @@ func (s *Service) controlOrchestration(
 		if !ok || !execution.Plan.Coordinated {
 			return nil, fmt.Errorf("当前会话没有可恢复的协调任务")
 		}
-		if err := s.startBackgroundOrchestration(
-			ctx,
-			execution,
-			strings.TrimSpace(execctx.ProjectID(ctx)),
-		); err != nil {
-			return nil, err
-		}
 		projectID := strings.TrimSpace(execctx.ProjectID(ctx))
 		reassigned, err := s.db.ReassignActiveProjectHypothesesToConversation(
 			ctx,
@@ -1509,6 +1395,20 @@ func (s *Service) controlOrchestration(
 			execctx.RunID(ctx),
 		)
 		if err != nil {
+			return nil, err
+		}
+		if _, err := s.db.ResumePausedProjectHypothesesForConversation(
+			ctx,
+			projectID,
+			conversationID,
+		); err != nil {
+			return nil, err
+		}
+		if err := s.startBackgroundOrchestration(
+			ctx,
+			execution,
+			projectID,
+		); err != nil {
 			return nil, err
 		}
 		if activeHandle := s.orchestrationFor(conversationID); activeHandle != nil {
@@ -1559,21 +1459,28 @@ func (s *Service) pauseOrchestrationForFastMode(ctx context.Context, conversatio
 				"pause",
 				"当前为主 Agent Fast 模式，后台编排已暂停",
 			)
+			_ = s.db.SetAgentOrchestrationPauseKind(
+				ctx,
+				conversationID,
+				database.AgentOrchestrationPauseFastMode,
+			)
 		}
 		return
 	}
 	if s.db == nil {
 		return
 	}
-	paused, err := s.db.PauseRunningAgentOrchestration(
+	paused, err := s.db.PauseRunningAgentOrchestrationWithKind(
 		ctx,
 		conversationID,
 		"当前为主 Agent Fast 模式，后台编排已暂停",
+		database.AgentOrchestrationPauseFastMode,
 	)
 	if err != nil || !paused {
 		return
 	}
 	if projectID := strings.TrimSpace(execctx.ProjectID(ctx)); projectID != "" {
+		s.PauseConversationWorkers(conversationID, "当前为主 Agent Fast 模式，后台编排已暂停")
 		_, _ = s.db.PauseRunningProjectHypothesesForConversation(
 			ctx,
 			projectID,
@@ -1602,6 +1509,7 @@ func (s *Service) PauseProject(
 		reason = "项目已暂停"
 	}
 	pauseReason := projectPauseReasonPrefix + reason
+	s.PauseProjectWorkers(projectID, pauseReason)
 	records, err := s.db.ListRecoverableAgentOrchestrations(ctx)
 	if err != nil {
 		return 0, err
@@ -1635,6 +1543,11 @@ func (s *Service) PauseProject(
 			pauseErrors = append(pauseErrors, err)
 			continue
 		}
+		_ = s.db.SetAgentOrchestrationPauseKind(
+			ctx,
+			record.ConversationID,
+			database.AgentOrchestrationPauseProject,
+		)
 		paused++
 	}
 	if _, err := s.db.PauseRunningProjectHypotheses(ctx, projectID, pauseReason); err != nil {
@@ -1644,6 +1557,38 @@ func (s *Service) PauseProject(
 		pauseErrors = append(pauseErrors, fmt.Errorf("暂停 Agent 会话状态: %w", err))
 	}
 	return paused, errors.Join(pauseErrors...)
+}
+
+func (s *Service) restorePausedWorkForConversation(
+	ctx context.Context,
+	projectID string,
+	conversationID string,
+	runID string,
+) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	projectID = strings.TrimSpace(projectID)
+	conversationID = strings.TrimSpace(conversationID)
+	if projectID == "" || conversationID == "" {
+		return fmt.Errorf("恢复暂停任务缺少项目或会话")
+	}
+	if _, err := s.db.ReassignPausedLegacyProjectHypothesesToConversation(
+		ctx,
+		projectID,
+		conversationID,
+		runID,
+	); err != nil {
+		return fmt.Errorf("接管无归属暂停任务失败: %w", err)
+	}
+	if _, err := s.db.ResumePausedProjectHypothesesForConversation(
+		ctx,
+		projectID,
+		conversationID,
+	); err != nil {
+		return fmt.Errorf("恢复当前会话暂停任务失败: %w", err)
+	}
+	return nil
 }
 
 func (s *Service) ResumeProject(
@@ -1699,6 +1644,29 @@ func (s *Service) ResumeProject(
 	if err != nil {
 		return 0, err
 	}
+	pending := make([]database.AgentOrchestration, 0, len(records))
+	for _, record := range records {
+		if record.ProjectID != projectID ||
+			record.OwnerUserID != userID ||
+			record.Status != database.AgentOrchestrationPaused {
+			continue
+		}
+		if _, err := s.db.ReassignPausedLegacyProjectHypothesesToConversation(
+			ctx,
+			projectID,
+			record.ConversationID,
+			record.RunID,
+		); err != nil {
+			return 0, fmt.Errorf("接管会话 %s 的暂停任务失败: %w", record.ConversationID, err)
+		}
+		pending = append(pending, record)
+	}
+	if _, err := s.db.ResumePausedProjectHypotheses(
+		ctx,
+		projectID,
+	); err != nil {
+		return 0, err
+	}
 	s.resetLLMCircuit()
 	maxRunning := s.configSnapshot().AgentMaxConcurrentSessions
 	if maxRunning <= 0 {
@@ -1710,12 +1678,7 @@ func (s *Service) ResumeProject(
 	}
 	resumed := 0
 	var resumeErrors []error
-	for _, record := range records {
-		if record.ProjectID != projectID ||
-			record.OwnerUserID != userID ||
-			record.Status != database.AgentOrchestrationPaused {
-			continue
-		}
+	for _, record := range pending {
 		if running >= maxRunning {
 			continue
 		}
@@ -1755,12 +1718,6 @@ func (s *Service) ResumeProject(
 			handle.signalWorkers()
 		}
 	}
-	if _, err := s.db.ResumePausedProjectHypotheses(
-		ctx,
-		projectID,
-	); err != nil {
-		resumeErrors = append(resumeErrors, err)
-	}
 	return resumed, errors.Join(resumeErrors...)
 }
 
@@ -1793,6 +1750,14 @@ func (s *Service) ResumeConversationOrchestration(
 		if record.ConversationID != conversationID || record.OwnerUserID != userID {
 			continue
 		}
+		if err := s.restorePausedWorkForConversation(
+			ctx,
+			record.ProjectID,
+			record.ConversationID,
+			record.RunID,
+		); err != nil {
+			return false, err
+		}
 		record.Feedback = append(record.Feedback, "用户请求继续当前会话的 Planner/Worker 编排。")
 		if record.Status == database.AgentOrchestrationPaused {
 			armed, err := s.db.ArmPausedAgentOrchestration(
@@ -1821,13 +1786,6 @@ func (s *Service) ResumeConversationOrchestration(
 		if !acquired {
 			return false, errOrchestrationLeaseLost
 		}
-		if _, err := s.db.ResumePausedProjectHypothesesForConversation(
-			ctx,
-			record.ProjectID,
-			record.ConversationID,
-		); err != nil {
-			return false, err
-		}
 		if handle := s.orchestrationFor(record.ConversationID); handle != nil {
 			handle.signalPlanner()
 			handle.signalWorkers()
@@ -1835,46 +1793,6 @@ func (s *Service) ResumeConversationOrchestration(
 		return true, nil
 	}
 	return false, nil
-}
-
-func (s *Service) orchestrationStatus(
-	ctx context.Context,
-	handle *backgroundOrchestration,
-) map[string]interface{} {
-	payload := map[string]interface{}{
-		"orchestration": handle.snapshot(),
-	}
-	projectID := strings.TrimSpace(execctx.ProjectID(ctx))
-	if s != nil && s.db != nil && projectID != "" {
-		missionState, missionErr := s.buildMissionStateWithCompletion(
-			ctx,
-			projectID,
-			strings.TrimSpace(execctx.UserID(ctx)),
-			handle,
-		)
-		if missionErr != nil {
-			payload["missionStateError"] = missionErr.Error()
-		} else {
-			payload["missionState"] = missionState
-		}
-		if active, err := s.db.ListProjectHypotheses(ctx, projectID, "", 200); err == nil {
-			payload["activeHypotheses"] = len(active)
-			payload["hypotheses"] = activeHypothesisSummary(active)
-		}
-		if pending, err := s.db.CountPendingAgentTriggers(ctx, execctx.ConversationID(ctx)); err == nil {
-			payload["pendingTriggers"] = pending
-		}
-		if recent, err := s.db.ListProjectTestResults(ctx, projectID, 100); err == nil {
-			payload["recentHypotheses"] = activeHypothesisSummary(recent)
-		}
-		if todos, err := s.db.ListAgentPlannerTodos(ctx, execctx.ConversationID(ctx)); err == nil {
-			payload["plannerTodos"] = todos
-		}
-	}
-	if s != nil {
-		payload["workers"] = s.workerControlsSnapshot(execctx.ConversationID(ctx))
-	}
-	return payload
 }
 
 func newOrchestratorControlTool(service *Service) tool.BaseTool {

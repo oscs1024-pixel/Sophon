@@ -311,6 +311,7 @@ func TestFinalizationPromptsRejectFalseDependencyBlockers(t *testing.T) {
 		"finalization": finalizationSynthesisPrompt,
 		"iterations":   iterationBudgetSynthesisPrompt,
 		"tokens":       tokenBudgetSynthesisPrompt,
+		"runtime":      runtimeBudgetSynthesisPrompt,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if !strings.Contains(prompt, rule) {

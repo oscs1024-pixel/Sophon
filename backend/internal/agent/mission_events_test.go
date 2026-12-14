@@ -58,3 +58,22 @@ func TestFastModeMissionEventIsImmediatelyProcessed(t *testing.T) {
 		t.Fatalf("Fast 模式不应积压待消费事件: pending=%+v err=%v", pending, err)
 	}
 }
+
+func TestMissionEventsAffectAsset(t *testing.T) {
+	items := []database.MissionEvent{
+		{Payload: map[string]interface{}{"assetId": "asset-a"}},
+		{Payload: map[string]interface{}{"asset_id": "asset-b"}},
+	}
+	if !missionEventsAffectAsset(items, "asset-a") {
+		t.Fatal("assetId 应匹配待消费事件")
+	}
+	if !missionEventsAffectAsset(items, "asset-b") {
+		t.Fatal("asset_id 应匹配待消费事件")
+	}
+	if missionEventsAffectAsset(items, "asset-c") {
+		t.Fatal("其他资产不应被待消费事件阻塞")
+	}
+	if missionEventsAffectAsset(items, "") {
+		t.Fatal("空资产不应匹配待消费事件")
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"sophon/internal/database"
 	knowledgepkg "sophon/internal/knowledge"
 	"sophon/internal/task"
+	"sophon/internal/workprofile"
 
 	"github.com/gin-gonic/gin"
 )
@@ -67,6 +68,27 @@ func (h *SettingsHandler) currentConfig() config.Config {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	return h.cfg
+}
+
+func (h *SettingsHandler) workProfileBudgets() map[string]workprofile.Budget {
+	if h != nil && h.agent != nil {
+		if provider, ok := h.agent.(interface {
+			WorkProfileBudgets() map[string]workprofile.Budget
+		}); ok {
+			return provider.WorkProfileBudgets()
+		}
+	}
+	result := make(map[string]workprofile.Budget)
+	registry, err := workprofile.Load(false)
+	if err != nil {
+		return result
+	}
+	for _, id := range workprofile.ConfigurableProfileIDs() {
+		if definition, ok := registry.Get(id); ok {
+			result[id] = definition.Budget
+		}
+	}
+	return result
 }
 
 func (h *SettingsHandler) AIStatus(c *gin.Context) {
@@ -154,6 +176,7 @@ func (h *SettingsHandler) AIStatus(c *gin.Context) {
 				"subagentMaxToolCalls":  cfg.AgentSubagentMaxToolCalls,
 				"maxHypotheses":         cfg.AgentMaxHypotheses,
 				"maxConcurrentSessions": cfg.AgentMaxConcurrentSessions,
+				"workProfileBudgets":    h.workProfileBudgets(),
 			},
 			"hitl": gin.H{
 				"enabled":        cfg.HITLEnabled,
@@ -197,15 +220,24 @@ type settingsLLMRequest struct {
 }
 
 type settingsAgentRequest struct {
-	Mock                  *bool `json:"mock"`
-	ContextMaxChars       *int  `json:"contextMaxChars"`
-	MaxTurnTokens         *int  `json:"maxTurnTokens"`
-	MaxIterations         *int  `json:"maxIterations"`
-	MaxDurationSeconds    *int  `json:"maxDurationSeconds"`
-	MaxToolCalls          *int  `json:"maxToolCalls"`
-	SubagentMaxToolCalls  *int  `json:"subagentMaxToolCalls"`
-	MaxHypotheses         *int  `json:"maxHypotheses"`
-	MaxConcurrentSessions *int  `json:"maxConcurrentSessions"`
+	Mock                  *bool                                       `json:"mock"`
+	ContextMaxChars       *int                                        `json:"contextMaxChars"`
+	MaxTurnTokens         *int                                        `json:"maxTurnTokens"`
+	MaxIterations         *int                                        `json:"maxIterations"`
+	MaxDurationSeconds    *int                                        `json:"maxDurationSeconds"`
+	MaxToolCalls          *int                                        `json:"maxToolCalls"`
+	SubagentMaxToolCalls  *int                                        `json:"subagentMaxToolCalls"`
+	MaxHypotheses         *int                                        `json:"maxHypotheses"`
+	MaxConcurrentSessions *int                                        `json:"maxConcurrentSessions"`
+	WorkProfileBudgets    map[string]settingsWorkProfileBudgetRequest `json:"workProfileBudgets"`
+}
+
+type settingsWorkProfileBudgetRequest struct {
+	Minutes          *int `json:"minutes"`
+	Hypotheses       *int `json:"hypotheses"`
+	ActiveHypotheses *int `json:"activeHypotheses"`
+	WorkerMinutes    *int `json:"workerMinutes"`
+	WorkerToolCalls  *int `json:"workerToolCalls"`
 }
 
 type settingsHITLRequest struct {
@@ -529,6 +561,74 @@ func (h *SettingsHandler) Update(c *gin.Context) {
 					Value: value,
 				})
 			}
+		}
+		if request.Agent.WorkProfileBudgets != nil {
+			configurableProfiles := workprofile.ConfigurableProfileIDs()
+			if len(request.Agent.WorkProfileBudgets) != len(configurableProfiles) {
+				badRequest(c, "invalid_settings", "场景预算必须一次提交全部可配置场景")
+				return
+			}
+			budgets := make(map[string]config.WorkProfileBudgetConfig)
+			for id, item := range next.WorkProfileBudgets {
+				budgets[id] = item
+			}
+			fileValues := make(map[string]map[string]int, len(request.Agent.WorkProfileBudgets))
+			seenProfiles := make(map[string]bool, len(configurableProfiles))
+			for rawID, value := range request.Agent.WorkProfileBudgets {
+				id := strings.ToLower(strings.TrimSpace(rawID))
+				if !workprofile.IsConfigurableProfile(id) {
+					badRequest(c, "invalid_settings", "不可配置的场景预算: "+id)
+					return
+				}
+				if seenProfiles[id] {
+					badRequest(c, "invalid_settings", "场景预算存在重复场景: "+id)
+					return
+				}
+				seenProfiles[id] = true
+				if value.Minutes == nil || value.Hypotheses == nil ||
+					value.ActiveHypotheses == nil || value.WorkerMinutes == nil ||
+					value.WorkerToolCalls == nil {
+					badRequest(c, "invalid_settings", "场景预算必须完整填写五个字段: "+id)
+					return
+				}
+				for field, itemValue := range map[string]int{
+					"minutes":          *value.Minutes,
+					"hypotheses":       *value.Hypotheses,
+					"activeHypotheses": *value.ActiveHypotheses,
+					"workerMinutes":    *value.WorkerMinutes,
+					"workerToolCalls":  *value.WorkerToolCalls,
+				} {
+					if itemValue < 0 || itemValue > 100000000 {
+						badRequest(c, "invalid_settings", "场景预算 "+id+"."+field+" 需在 0-100000000 之间")
+						return
+					}
+				}
+				budgets[id] = config.WorkProfileBudgetConfig{
+					Minutes:          value.Minutes,
+					Hypotheses:       value.Hypotheses,
+					ActiveHypotheses: value.ActiveHypotheses,
+					WorkerMinutes:    value.WorkerMinutes,
+					WorkerToolCalls:  value.WorkerToolCalls,
+				}
+				fileValues[id] = map[string]int{
+					"minutes":           *value.Minutes,
+					"hypotheses":        *value.Hypotheses,
+					"active_hypotheses": *value.ActiveHypotheses,
+					"worker_minutes":    *value.WorkerMinutes,
+					"worker_tool_calls": *value.WorkerToolCalls,
+				}
+			}
+			for _, id := range configurableProfiles {
+				if !seenProfiles[id] {
+					badRequest(c, "invalid_settings", "场景预算缺少场景: "+id)
+					return
+				}
+			}
+			next.WorkProfileBudgets = budgets
+			updates = append(updates, config.FieldUpdate{
+				Path:  []string{"agent", "work_profile_budgets"},
+				Value: fileValues,
+			})
 		}
 		reloaded = append(reloaded, "agent")
 	}

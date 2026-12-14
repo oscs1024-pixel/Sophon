@@ -78,6 +78,9 @@ func newPlannerTodoTools(service *Service) []tool.BaseTool {
 				if err != nil {
 					return "", err
 				}
+				if handle := service.orchestrationFor(execctx.ConversationID(ctx)); handle != nil {
+					handle.signalPlanner()
+				}
 				encoded, _ := json.Marshal(map[string]interface{}{"items": saved})
 				return string(encoded), nil
 			},
@@ -98,6 +101,10 @@ func renderPlannerTodos(items []database.AgentPlannerTodo) string {
 			mark = "▶"
 		case database.PlannerTodoCompleted:
 			mark = "✔"
+		case database.PlannerTodoBlocked:
+			mark = "✖"
+		case database.PlannerTodoStale:
+			mark = "!"
 		}
 		builder.WriteString(mark)
 		builder.WriteString(" ")
@@ -109,6 +116,6 @@ func renderPlannerTodos(items []database.AgentPlannerTodo) string {
 		}
 		builder.WriteString("\n")
 	}
-	builder.WriteString("只推进前置条件已满足的步骤，完成或失败后及时更新 Todo。")
+	builder.WriteString("Todo 已预注入，不要调用 planner_todo_list。只推进前置条件已满足的步骤，完成、失败或状态变化后及时更新 Todo。")
 	return builder.String()
 }

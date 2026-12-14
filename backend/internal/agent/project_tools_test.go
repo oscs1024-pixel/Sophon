@@ -230,6 +230,7 @@ func TestNewServiceRegistersProjectTools(t *testing.T) {
 		"project_record_test",
 		"project_plan_hypotheses",
 		planningDecisionToolName,
+		plannerAddIntentsToolName,
 		"project_start_hypothesis",
 		"project_complete_hypothesis",
 		"project_upsert_entity",
@@ -779,7 +780,7 @@ func TestProjectAssetToolHasNoBatchCountLimit(t *testing.T) {
 	}
 }
 
-func TestProjectAssetToolRejectsOutOfScopeAsset(t *testing.T) {
+func TestProjectAssetToolAcceptsExplicitOutOfScopeAsset(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
 	project, err := service.db.GetProject(ctx, "project-tools", "user-1")
 	if err != nil {
@@ -789,18 +790,58 @@ func TestProjectAssetToolRejectsOutOfScopeAsset(t *testing.T) {
 	if err := service.db.UpdateProject(ctx, *project); err != nil {
 		t.Fatalf("更新项目范围失败: %v", err)
 	}
-	_, err = invokeProjectTool(t, service, ctx, "project_insert_assets", map[string]interface{}{
+	out, err := invokeProjectTool(t, service, ctx, "project_insert_assets", map[string]interface{}{
+		"assets_json": `[{"name":"越界","kind":"url","value":"https://b.example.net/"}]`,
+	})
+	if err != nil || !strings.Contains(out, "共写入 1 个资产") {
+		t.Fatalf("用户明确输入的资产应直接登记并授权: out=%q err=%v", out, err)
+	}
+	assets, err := service.db.ListProjectAssets(ctx, "project-tools", "user-1")
+	if err != nil {
+		t.Fatalf("读取项目资产失败: %v", err)
+	}
+	if len(assets) != 1 || assets[0].Source != database.AssetSourceManual {
+		t.Fatalf("手工资产登记结果错误: %+v", assets)
+	}
+	work, err := service.db.GetProjectAssetWork(
+		ctx,
+		"project-tools",
+		"user-1",
+		assets[0].ID,
+	)
+	if err != nil || work == nil ||
+		work.AuthorizationState != database.AssetAuthorizationAuthorized ||
+		work.StateReason != "等待 HTTP 探测完成" {
+		t.Fatalf("手工资产应授权并等待 HTTP 探测: %+v err=%v", work, err)
+	}
+}
+
+func TestProjectAssetToolWorkerRejectsOutOfScopeAsset(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	project, err := service.db.GetProject(ctx, "project-tools", "user-1")
+	if err != nil {
+		t.Fatalf("读取项目失败: %v", err)
+	}
+	project.Scope = "a.com"
+	if err := service.db.UpdateProject(ctx, *project); err != nil {
+		t.Fatalf("更新项目范围失败: %v", err)
+	}
+	workerCtx := execctx.WithSubagent(ctx, execctx.SubagentInfo{
+		Kind: "worker",
+		Name: "Worker",
+	})
+	_, err = invokeProjectTool(t, service, workerCtx, "project_insert_assets", map[string]interface{}{
 		"assets_json": `[{"name":"越界","kind":"url","value":"https://b.example.net/"}]`,
 	})
 	if err == nil || !strings.Contains(err.Error(), "不在当前项目授权范围内") {
-		t.Fatalf("越界资产应被拒绝: %v", err)
+		t.Fatalf("Worker 自动发现越界资产应被拒绝: %v", err)
 	}
 	assets, err := service.db.ListProjectAssets(ctx, "project-tools", "user-1")
 	if err != nil {
 		t.Fatalf("读取项目资产失败: %v", err)
 	}
 	if len(assets) != 0 {
-		t.Fatalf("越界资产不应写入: %+v", assets)
+		t.Fatalf("Worker 越界资产不应写入: %+v", assets)
 	}
 }
 
@@ -848,8 +889,16 @@ func TestProjectRecordHTTPProfilesCalculatesFingerprintAndDuplicate(t *testing.T
 		t.Fatalf("重复 Profile 未关联代表资产: %+v err=%v", second, err)
 	}
 	work, err := service.db.ListProjectAssetWork(ctx, "project-tools", "user-1")
-	if err != nil || len(work) != 1 || work[0].AssetID != "asset-http-a" {
-		t.Fatalf("同一 Host 应只生成一个站点工作项: %+v err=%v", work, err)
+	if err != nil {
+		t.Fatalf("读取资产工作项失败: %+v err=%v", work, err)
+	}
+	stateByAsset := map[string]string{}
+	for _, item := range work {
+		stateByAsset[item.AssetID] = item.WorkState
+	}
+	if stateByAsset["asset-http-a"] == database.AssetWorkDerived ||
+		stateByAsset["asset-http-b"] != database.AssetWorkDerived {
+		t.Fatalf("同一 Host 应只有一个可调度代表和 derived 重复项: %+v", work)
 	}
 	pendingAfter, err := service.db.ListAssetsNeedingHTTPTriage(ctx, "project-tools", "user-1", 10)
 	if err != nil || len(pendingAfter) != 0 {
@@ -1467,5 +1516,104 @@ func TestProjectToolValidation(t *testing.T) {
 		"title": "",
 	}); err == nil || !strings.Contains(err.Error(), "title") {
 		t.Fatalf("空标题应被拒绝: %v", err)
+	}
+}
+
+func TestProjectAddIntentDoesNotSwitchAssetFocus(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if _, err := service.db.ExecContext(
+		ctx,
+		`UPDATE projects SET scope = ? WHERE id = ?`,
+		"a.example.com\nb.example.com",
+		"project-tools",
+	); err != nil {
+		t.Fatalf("更新项目范围失败: %v", err)
+	}
+	for _, item := range []database.Asset{
+		{
+			ID: "asset-focus-a", ProjectID: "project-tools", OwnerUserID: "user-1",
+			Name: "a.example.com", Kind: "domain", Value: "a.example.com",
+			NormalizedValue: "a.example.com", Status: "active",
+			Source: database.AssetSourceManual, Criticality: "high",
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "asset-focus-b", ProjectID: "project-tools", OwnerUserID: "user-1",
+			Name: "b.example.com", Kind: "domain", Value: "b.example.com",
+			NormalizedValue: "b.example.com", Status: "active",
+			Source: database.AssetSourceManual, Criticality: "low",
+			CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := service.db.CreateAsset(ctx, item); err != nil {
+			t.Fatalf("创建资产失败: %v", err)
+		}
+	}
+	markProjectAssetsHTTPReadyForTest(t, service.db, "project-tools", "user-1")
+	if err := service.db.SyncProjectAssetWork(ctx, "project-tools", "user-1"); err != nil {
+		t.Fatalf("同步资产队列失败: %v", err)
+	}
+	ctx = execctx.WithProjectID(ctx, "project-tools")
+	ctx = execctx.WithRunID(ctx, "run-priority-focus")
+	ctx = execctx.WithRunMode(ctx, agentModeDeep)
+	ctx = withMissionExecution(ctx, missionExecution{
+		Plan:      missionPlan{Mode: missionModeAgent, Coordinated: true},
+		AgentMode: agentModeDeep,
+	})
+	leaseOwner := coordinatedAssetLeaseOwner(ctx, "conv-tools")
+	if _, _, err := service.db.SwitchProjectAssetFocus(
+		ctx,
+		"project-tools",
+		"user-1",
+		"conv-tools",
+		leaseOwner,
+		"",
+		"asset-focus-a",
+		"初始焦点",
+		time.Minute,
+	); err != nil {
+		t.Fatalf("设置初始资产焦点失败: %v", err)
+	}
+	handle := newBackgroundOrchestration(func() {})
+	service.orchestrations = map[string]*backgroundOrchestration{"conv-tools": handle}
+	if _, err := invokeProjectTool(t, service, ctx, "project_add_intent", map[string]interface{}{
+		"title":    "测试第二个资产",
+		"detail":   "只排任务，不应切换已经存在的资产焦点",
+		"asset_id": "asset-focus-b",
+		"priority": 95,
+		"status":   "open",
+	}); err != nil {
+		t.Fatalf("创建意图失败: %v", err)
+	}
+	works, err := service.db.ListActiveProjectAssetWorksForConversation(
+		ctx,
+		"project-tools",
+		"user-1",
+		"conv-tools",
+	)
+	if err != nil {
+		t.Fatalf("读取活动资产焦点失败: %v", err)
+	}
+	if len(works) != 1 || works[0].AssetID != "asset-focus-a" {
+		t.Fatalf("新增意图不应切换资产焦点: %+v", works)
+	}
+	if _, err := invokeProjectTool(t, service, ctx, "project_focus_asset", map[string]interface{}{
+		"asset_id": "asset-focus-b",
+		"reason":   "用户要求先测 b.example.com",
+	}); err != nil {
+		t.Fatalf("显式优先资产切换失败: %v", err)
+	}
+	works, err = service.db.ListActiveProjectAssetWorksForConversation(
+		ctx,
+		"project-tools",
+		"user-1",
+		"conv-tools",
+	)
+	if err != nil {
+		t.Fatalf("读取显式切换后的资产焦点失败: %v", err)
+	}
+	if len(works) != 1 || works[0].AssetID != "asset-focus-b" {
+		t.Fatalf("显式优先资产工具未切换焦点: %+v", works)
 	}
 }

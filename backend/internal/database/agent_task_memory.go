@@ -46,16 +46,17 @@ type AgentTaskMemory struct {
 }
 
 type AgentTaskMemoryFilter struct {
-	OwnerUserID string
-	ProjectID   string
-	TaskKey     string
-	TaskType    string
-	AgentRole   string
-	RecordType  string
-	Status      string
-	Query       string
-	Limit       int
-	Offset      int
+	OwnerUserID    string
+	ProjectID      string
+	ConversationID string
+	TaskKey        string
+	TaskType       string
+	AgentRole      string
+	RecordType     string
+	Status         string
+	Query          string
+	Limit          int
+	Offset         int
 }
 
 func (db *DB) AppendAgentTaskMemory(
@@ -206,6 +207,32 @@ func (db *DB) GetLatestAgentTaskMemory(
 	return &item, nil
 }
 
+func (db *DB) DeleteAgentTaskMemoryTask(
+	ctx context.Context,
+	ownerUserID string,
+	projectID string,
+	taskKey string,
+) (int64, error) {
+	ownerUserID = strings.TrimSpace(ownerUserID)
+	projectID = strings.TrimSpace(projectID)
+	taskKey = strings.TrimSpace(taskKey)
+	if ownerUserID == "" || projectID == "" || taskKey == "" {
+		return 0, fmt.Errorf("用户、项目和任务键不能为空")
+	}
+	result, err := db.ExecContext(
+		ctx,
+		`DELETE FROM agent_task_memory
+		 WHERE owner_user_id = ? AND project_id = ? AND task_key = ?`,
+		ownerUserID,
+		projectID,
+		taskKey,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}
+
 func (db *DB) ListAgentTaskMemoryHistory(
 	ctx context.Context,
 	filter AgentTaskMemoryFilter,
@@ -270,6 +297,10 @@ func (db *DB) ListLatestAgentTaskMemory(
 		)`,
 	}
 	args := []interface{}{strings.TrimSpace(filter.OwnerUserID), strings.TrimSpace(filter.ProjectID)}
+	if value := strings.TrimSpace(filter.ConversationID); value != "" {
+		clauses = append(clauses, "m.conversation_id = ?")
+		args = append(args, value)
+	}
 	if value := strings.ToLower(strings.TrimSpace(filter.TaskType)); value != "" {
 		clauses = append(clauses, "m.task_type = ?")
 		args = append(args, value)

@@ -137,8 +137,11 @@ func (b *workerBudgetState) noteBlockedCall() int {
 
 func isWorkerStateReadTool(name string) bool {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "project_list", "project_get", "project_next_targets", "project_next_assets", "project_asset_closeout", "project_graph_overview",
-		"project_list_hypotheses", "planner_todo_list":
+	case "project_list", "project_get", "project_get_finding", "project_next_targets",
+		"project_next_assets", "project_asset_card", "project_asset_closeout",
+		"project_graph_overview", "project_list_assets", "project_list_facts",
+		"project_list_findings", "project_list_hypotheses", "project_mission_state",
+		"project_plan_frontier":
 		return true
 	default:
 		return false

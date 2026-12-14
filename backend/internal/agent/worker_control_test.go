@@ -141,7 +141,11 @@ func TestPauseAssetWorkersCancelsWithoutMarkingStopped(t *testing.T) {
 		secondCancelled = true
 	})
 	second.bindAsset("project-asset-pause", "asset-a")
-	paused := service.PauseAssetWorkers("project-asset-pause", "asset-a")
+	paused := service.PauseAssetWorkers(
+		"project-asset-pause",
+		"asset-a",
+		"优先资产从 asset-a 切换到 asset-b",
+	)
 	if paused != 2 || !firstCancelled || !secondCancelled {
 		t.Fatalf("应暂停目标资产的 Worker: paused=%d first=%t second=%t", paused, firstCancelled, secondCancelled)
 	}
@@ -150,6 +154,34 @@ func TestPauseAssetWorkersCancelsWithoutMarkingStopped(t *testing.T) {
 	}
 	if !first.isPaused() || !second.isPaused() {
 		t.Fatal("资产切换应把 Worker 标记为暂停")
+	}
+	reason, message := first.pauseDetails()
+	if reason != "asset_focus_switch" || !strings.Contains(message, "asset-a") {
+		t.Fatalf("资产切换暂停原因未保存: reason=%s message=%s", reason, message)
+	}
+}
+
+func TestPauseProjectWorkersRecordsProjectReason(t *testing.T) {
+	service := &Service{}
+	first := service.registerWorkerControl("conv-project-pause", "hypothesis-a", nil)
+	first.bindAsset("project-pause-reason", "asset-a")
+	other := service.registerWorkerControl("conv-project-pause", "hypothesis-b", nil)
+	other.bindAsset("project-other", "asset-b")
+	paused := service.PauseProjectWorkers(
+		"project-pause-reason",
+		projectPauseReasonPrefix+"用户暂停项目",
+	)
+	if paused != 1 || !first.isPaused() || other.isPaused() {
+		t.Fatalf(
+			"应按项目暂停 Worker: paused=%d first=%t other=%t",
+			paused,
+			first.isPaused(),
+			other.isPaused(),
+		)
+	}
+	reason, message := first.pauseDetails()
+	if reason != "project_paused" || !strings.Contains(message, "用户暂停项目") {
+		t.Fatalf("项目暂停原因未保存: reason=%s message=%s", reason, message)
 	}
 }
 

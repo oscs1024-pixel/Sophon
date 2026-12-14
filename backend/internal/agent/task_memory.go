@@ -90,16 +90,24 @@ func newTaskMemoryTools(service *Service) []tool.BaseTool {
 					[]string{"all", database.AgentTaskRecordPlan, database.AgentTaskRecordCheckpoint, database.AgentTaskRecordFinal},
 					false,
 				),
-				"history": booleanParam("是否读取历史版本"),
-				"limit":   integerParam("历史分页数量，最大 50"),
-				"offset":  integerParam("历史分页偏移"),
+				"scope": stringEnumParam(
+					"读取范围：current=当前 Agent，workers=当前会话全部 Worker，all=主 Agent 和 Worker",
+					[]string{"current", "workers", "all"},
+					false,
+				),
+				"hypothesis_id": stringParam("按指定 Worker Hypothesis 读取任务记忆"),
+				"history":       booleanParam("是否读取历史版本"),
+				"limit":         integerParam("历史分页数量，最大 50"),
+				"offset":        integerParam("历史分页偏移"),
 			},
 			run: func(ctx context.Context, raw string) (string, error) {
 				var request struct {
-					RecordType string `json:"record_type"`
-					History    bool   `json:"history"`
-					Limit      int    `json:"limit"`
-					Offset     int    `json:"offset"`
+					RecordType   string `json:"record_type"`
+					Scope        string `json:"scope"`
+					HypothesisID string `json:"hypothesis_id"`
+					History      bool   `json:"history"`
+					Limit        int    `json:"limit"`
+					Offset       int    `json:"offset"`
 				}
 				if err := decodeToolArgs(raw, &request); err != nil {
 					return "", err
@@ -111,6 +119,67 @@ func newTaskMemoryTools(service *Service) []tool.BaseTool {
 				recordType := strings.ToLower(strings.TrimSpace(request.RecordType))
 				if recordType == "" {
 					recordType = "all"
+				}
+				hypothesisID := strings.TrimSpace(request.HypothesisID)
+				if hypothesisID != "" {
+					taskKey := "worker:" + hypothesisID
+					result := map[string]interface{}{"task_key": taskKey}
+					for _, kind := range []string{
+						database.AgentTaskRecordPlan,
+						database.AgentTaskRecordCheckpoint,
+						database.AgentTaskRecordFinal,
+					} {
+						if recordType != "all" && recordType != kind {
+							continue
+						}
+						item, loadErr := service.db.GetLatestAgentTaskMemory(
+							ctx,
+							identity.UserID,
+							identity.ProjectID,
+							taskKey,
+							kind,
+						)
+						if loadErr != nil {
+							return "", loadErr
+						}
+						if item != nil {
+							result[kind] = item
+						}
+					}
+					encoded, _ := json.Marshal(result)
+					return string(encoded), nil
+				}
+				scope := strings.ToLower(strings.TrimSpace(request.Scope))
+				if scope == "" {
+					scope = "current"
+				}
+				if scope != "current" {
+					if request.History {
+						return "", fmt.Errorf("workers/all 范围暂不支持历史分页，请指定 hypothesis_id 后读取当前任务历史")
+					}
+					limit := request.Limit
+					if limit <= 0 || limit > 50 {
+						limit = taskMemoryToolHistoryPageSize
+					}
+					filter := database.AgentTaskMemoryFilter{
+						OwnerUserID:    identity.UserID,
+						ProjectID:      identity.ProjectID,
+						ConversationID: identity.ConversationID,
+						Limit:          limit,
+					}
+					if scope == "workers" {
+						filter.TaskType = database.AgentTaskTypeWorker
+					}
+					items, total, listErr := service.db.ListLatestAgentTaskMemory(ctx, filter)
+					if listErr != nil {
+						return "", listErr
+					}
+					encoded, _ := json.Marshal(map[string]interface{}{
+						"scope": scope,
+						"items": items,
+						"total": total,
+					})
+					return string(encoded), nil
 				}
 				if request.History {
 					if recordType == "all" {
@@ -208,7 +277,7 @@ func (s *Service) taskMemoryWriteTool(
 			"summary": stringParam("一句话任务摘要", true),
 			"payload": {
 				Type:     schema.Object,
-				Desc:     "结构化任务状态：objective/currentFocus/completed/evidence/decisions/blockers/nextSteps",
+				Desc:     "结构化任务状态：objective/currentFocus/completed/evidence/decisions/blockers/nextSteps；列表字段可传字符串或字符串数组；status 建议放在顶层，兼容 payload.status",
 				Required: true,
 			},
 			"status": stringEnumParam(
@@ -230,6 +299,18 @@ func (s *Service) taskMemoryWriteTool(
 			}
 			if err := decodeToolArgs(raw, &request); err != nil {
 				return "", err
+			}
+			payloadRaw, payloadStatus, statusErr := extractTaskMemoryPayloadStatus(request.Payload)
+			if statusErr != nil {
+				return "", statusErr
+			}
+			requestStatus := strings.ToLower(strings.TrimSpace(request.Status))
+			payloadStatus = strings.ToLower(strings.TrimSpace(payloadStatus))
+			if requestStatus != "" && payloadStatus != "" && requestStatus != payloadStatus {
+				return "", fmt.Errorf("顶层 status 与 payload.status 不一致")
+			}
+			if requestStatus == "" {
+				requestStatus = payloadStatus
 			}
 			identity, err := s.currentTaskMemoryIdentity(ctx)
 			if err != nil {
@@ -253,7 +334,7 @@ func (s *Service) taskMemoryWriteTool(
 					return "", fmt.Errorf("任务已有最终总结，不能在原任务上继续写计划或阶段成果")
 				}
 			}
-			payload, normalizedPayload, err := normalizeTaskMemoryPayload(request.Payload)
+			payload, normalizedPayload, err := normalizeTaskMemoryPayload(payloadRaw)
 			if err != nil {
 				return "", err
 			}
@@ -264,7 +345,7 @@ func (s *Service) taskMemoryWriteTool(
 			if len([]rune(summary)) > taskMemorySummaryMaxRunes {
 				return "", fmt.Errorf("summary 不能超过 %d 字符", taskMemorySummaryMaxRunes)
 			}
-			status := strings.ToLower(strings.TrimSpace(request.Status))
+			status := requestStatus
 			if status == "" {
 				status = database.AgentTaskStatusActive
 			}
@@ -365,6 +446,94 @@ func (s *Service) currentTaskMemoryIdentity(ctx context.Context) (*taskMemoryIde
 	}
 }
 
+func (s *Service) ensureWorkerTaskPlan(
+	ctx context.Context,
+	hypothesisID string,
+	prompt string,
+) error {
+	hypothesisID = strings.TrimSpace(hypothesisID)
+	if hypothesisID == "" {
+		return nil
+	}
+	identity, err := s.currentTaskMemoryIdentity(ctx)
+	if err != nil {
+		return err
+	}
+	existing, err := s.db.GetLatestAgentTaskMemory(
+		ctx,
+		identity.UserID,
+		identity.ProjectID,
+		identity.TaskKey,
+		database.AgentTaskRecordPlan,
+	)
+	if err != nil || existing != nil {
+		return err
+	}
+	objective := sanitizeTaskMemoryText(truncateProjectText(prompt, taskMemoryPayloadFieldMax))
+	payloadJSON, _, err := normalizeTaskMemoryPayload(mustJSONRaw(taskMemoryPayload{
+		Objective:    objective,
+		CurrentFocus: "执行 Hypothesis " + hypothesisID,
+		NextSteps: []string{
+			"检查已有事实、证据和当前测试面",
+			"执行最小必要验证并持续写回事实",
+			"完成 Hypothesis 终态并总结结果",
+		},
+	}))
+	if err != nil {
+		return err
+	}
+	saved, err := s.db.AppendAgentTaskMemory(ctx, database.AgentTaskMemory{
+		ProjectID:      identity.ProjectID,
+		OwnerUserID:    identity.UserID,
+		ConversationID: identity.ConversationID,
+		TaskType:       identity.TaskType,
+		AgentRole:      identity.AgentRole,
+		TaskKey:        identity.TaskKey,
+		RecordType:     database.AgentTaskRecordPlan,
+		Status:         database.AgentTaskStatusActive,
+		Summary:        "Worker 自动任务计划：" + truncateProjectText(identity.TaskKey, 500),
+		PayloadJSON:    payloadJSON,
+		Iteration:      currentTaskMemoryIteration(ctx),
+		SourceRef:      strings.TrimSpace(execctx.RunID(ctx)),
+	})
+	if err != nil {
+		return err
+	}
+	s.auditTaskMemory(
+		ctx,
+		identity,
+		database.AgentTaskRecordPlan,
+		saved.Version,
+		database.AgentTaskStatusActive,
+		nil,
+	)
+	return nil
+}
+
+func extractTaskMemoryPayloadStatus(raw json.RawMessage) (json.RawMessage, string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return raw, "", nil
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil || object == nil {
+		return raw, "", nil
+	}
+	rawStatus, ok := object["status"]
+	if !ok {
+		return raw, "", nil
+	}
+	var status string
+	if err := json.Unmarshal(rawStatus, &status); err != nil {
+		return nil, "", fmt.Errorf("payload.status 必须是字符串")
+	}
+	delete(object, "status")
+	withoutStatus, err := json.Marshal(object)
+	if err != nil {
+		return nil, "", err
+	}
+	return withoutStatus, strings.TrimSpace(status), nil
+}
+
 func normalizeTaskMemoryPayload(raw json.RawMessage) (string, taskMemoryPayload, error) {
 	var payload taskMemoryPayload
 	if len(raw) == 0 || string(raw) == "null" {
@@ -383,8 +552,27 @@ func normalizeTaskMemoryPayload(raw json.RawMessage) (string, taskMemoryPayload,
 			return "", payload, fmt.Errorf("payload 包含未知字段 %s", key)
 		}
 	}
-	if err := json.Unmarshal(raw, &payload); err != nil {
+	var scalarFields struct {
+		Objective    string `json:"objective"`
+		CurrentFocus string `json:"currentFocus"`
+	}
+	if err := json.Unmarshal(raw, &scalarFields); err != nil {
 		return "", payload, fmt.Errorf("payload 格式不正确: %w", err)
+	}
+	payload.Objective = scalarFields.Objective
+	payload.CurrentFocus = scalarFields.CurrentFocus
+	for field, target := range map[string]*[]string{
+		"completed": &payload.Completed,
+		"evidence":  &payload.Evidence,
+		"decisions": &payload.Decisions,
+		"blockers":  &payload.Blockers,
+		"nextSteps": &payload.NextSteps,
+	} {
+		values, listErr := decodeTaskMemoryStringList(object[field])
+		if listErr != nil {
+			return "", payload, fmt.Errorf("payload.%s 必须是字符串或字符串数组", field)
+		}
+		*target = values
 	}
 	payload.Objective = sanitizeTaskMemoryText(payload.Objective)
 	payload.CurrentFocus = sanitizeTaskMemoryText(payload.CurrentFocus)
@@ -409,6 +597,21 @@ func normalizeTaskMemoryPayload(raw json.RawMessage) (string, taskMemoryPayload,
 		return "", payload, fmt.Errorf("payload 不能超过 16 KiB")
 	}
 	return string(encoded), payload, nil
+}
+
+func decodeTaskMemoryStringList(raw json.RawMessage) ([]string, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var values []string
+	if err := json.Unmarshal(raw, &values); err == nil {
+		return values, nil
+	}
+	var value string
+	if err := json.Unmarshal(raw, &value); err == nil {
+		return []string{value}, nil
+	}
+	return nil, fmt.Errorf("invalid string list")
 }
 
 func normalizeTaskMemoryList(values []string) []string {
@@ -470,6 +673,11 @@ func (s *Service) taskMemoryBriefing(
 	conversationID string,
 	userID string,
 ) string {
+	info, _ := execctx.Subagent(ctx)
+	subagentKind := strings.ToLower(strings.TrimSpace(info.Kind))
+	if subagentKind == "planner" {
+		return ""
+	}
 	identity, err := s.currentTaskMemoryIdentity(ctx)
 	if err != nil ||
 		identity.ConversationID != strings.TrimSpace(conversationID) ||
@@ -495,24 +703,52 @@ func (s *Service) taskMemoryBriefing(
 		}
 		latest[recordType] = item
 	}
-	if latest[database.AgentTaskRecordPlan] == nil &&
-		latest[database.AgentTaskRecordCheckpoint] == nil &&
-		latest[database.AgentTaskRecordFinal] == nil {
-		return ""
-	}
 	var builder strings.Builder
-	builder.WriteString("\n\n【任务工作记忆】\n")
-	builder.WriteString("- 任务键：")
-	builder.WriteString(identity.TaskKey)
-	builder.WriteString("\n")
-	if plan := latest[database.AgentTaskRecordPlan]; plan != nil {
-		builder.WriteString(renderTaskMemoryRecord("当前计划", plan))
+	if latest[database.AgentTaskRecordPlan] != nil ||
+		latest[database.AgentTaskRecordCheckpoint] != nil ||
+		latest[database.AgentTaskRecordFinal] != nil {
+		builder.WriteString("\n\n【当前 Agent 任务记忆】\n")
+		builder.WriteString("- 任务键：")
+		builder.WriteString(identity.TaskKey)
+		builder.WriteString("\n")
+		if plan := latest[database.AgentTaskRecordPlan]; plan != nil {
+			builder.WriteString(renderTaskMemoryRecord("当前计划", plan))
+		}
+		if checkpoint := latest[database.AgentTaskRecordCheckpoint]; checkpoint != nil {
+			builder.WriteString(renderTaskMemoryRecord("最新阶段成果", checkpoint))
+		}
+		if final := latest[database.AgentTaskRecordFinal]; final != nil {
+			builder.WriteString(renderTaskMemoryRecord("最终总结", final))
+		}
 	}
-	if checkpoint := latest[database.AgentTaskRecordCheckpoint]; checkpoint != nil {
-		builder.WriteString(renderTaskMemoryRecord("最新阶段成果", checkpoint))
+	if subagentKind == "" {
+		workers, _, listErr := s.db.ListLatestAgentTaskMemory(
+			ctx,
+			database.AgentTaskMemoryFilter{
+				OwnerUserID:    identity.UserID,
+				ProjectID:      identity.ProjectID,
+				ConversationID: identity.ConversationID,
+				TaskType:       database.AgentTaskTypeWorker,
+				Limit:          10,
+			},
+		)
+		if listErr != nil {
+			log.Printf("agent task memory worker summary failed conversation=%s: %v", identity.ConversationID, listErr)
+		} else if len(workers) > 0 {
+			builder.WriteString("\n【最近 Worker 任务记忆】\n")
+			for _, item := range workers {
+				builder.WriteString("- ")
+				builder.WriteString(item.TaskKey)
+				builder.WriteString("（")
+				builder.WriteString(item.Status)
+				builder.WriteString("）：")
+				builder.WriteString(truncateRunes(item.Summary, 500))
+				builder.WriteString("\n")
+			}
+		}
 	}
-	if final := latest[database.AgentTaskRecordFinal]; final != nil {
-		builder.WriteString(renderTaskMemoryRecord("最终总结", final))
+	if builder.Len() == 0 {
+		return ""
 	}
 	return truncateRunes(builder.String(), taskMemoryBriefMaxRunes)
 }
@@ -613,10 +849,47 @@ func (s *Service) ensureTaskFinalMemory(
 	status string,
 	summary string,
 ) error {
+	if info, _ := execctx.Subagent(ctx); strings.EqualFold(
+		strings.TrimSpace(info.Kind),
+		"planner",
+	) {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	identity, err := s.currentTaskMemoryIdentity(ctx)
 	if err != nil {
+		return nil
+	}
+	status = normalizeTaskFinalStatus(status)
+	if identity.TaskType == database.AgentTaskTypeWorker &&
+		status == database.AgentTaskStatusCompleted {
+		deleted, deleteErr := s.db.DeleteAgentTaskMemoryTask(
+			ctx,
+			identity.UserID,
+			identity.ProjectID,
+			identity.TaskKey,
+		)
+		if deleteErr != nil {
+			return deleteErr
+		}
+		username := identity.UserID
+		if user, userErr := s.db.GetUserByID(ctx, identity.UserID); userErr == nil && user != nil {
+			username = user.Username
+		}
+		if auditErr := s.db.AddAuditLog(ctx, database.AuditLog{
+			UserID: identity.UserID, Username: username,
+			Action:       "agent.task_memory.cleanup",
+			ResourceType: "project", ResourceID: identity.ProjectID,
+			Result: "success",
+			Detail: fmt.Sprintf(
+				"task=%s type=worker reason=completed deleted=%d",
+				identity.TaskKey,
+				deleted,
+			),
+		}); auditErr != nil {
+			log.Printf("agent task memory cleanup audit failed task=%s: %v", identity.TaskKey, auditErr)
+		}
 		return nil
 	}
 	existing, err := s.db.GetLatestAgentTaskMemory(
@@ -658,7 +931,6 @@ func (s *Service) ensureTaskFinalMemory(
 	if strings.TrimSpace(payload.Objective) == "" && plan != nil {
 		payload.Objective = plan.Summary
 	}
-	status = normalizeTaskFinalStatus(status)
 	summary = sanitizeTaskMemoryText(summary)
 	if summary == "" {
 		summary = "任务已结束"
@@ -697,6 +969,12 @@ func (s *Service) writeTaskMemoryGuardCheckpoint(
 	reason string,
 	iteration int,
 ) error {
+	if info, _ := execctx.Subagent(ctx); strings.EqualFold(
+		strings.TrimSpace(info.Kind),
+		"planner",
+	) {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	identity, err := s.currentTaskMemoryIdentity(ctx)

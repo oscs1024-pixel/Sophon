@@ -87,7 +87,9 @@ func TestStructuredFactConflictBlocksAndResolves(t *testing.T) {
 		t.Fatalf("写入事实 B 失败: %v", err)
 	}
 	conflicts, err := invokeProjectTool(t, service, ctx, "project_fact_audit", map[string]interface{}{"action": "list"})
-	if err != nil || !strings.Contains(conflicts, "service-status-a") || !strings.Contains(conflicts, "service-status-b") {
+	if err != nil ||
+		!strings.Contains(conflicts, "target/service-status-a") ||
+		!strings.Contains(conflicts, "target/service-status-b") {
 		t.Fatalf("事实冲突未建立: %q err=%v", conflicts, err)
 	}
 	situation := service.projectSituation(ctx, "project-tools", "user-1")
@@ -101,10 +103,10 @@ func TestStructuredFactConflictBlocksAndResolves(t *testing.T) {
 	winnerID := ""
 	loserID := ""
 	for _, fact := range facts {
-		if fact.Key == "service-status-b" {
+		if fact.Key == "target/service-status-b" {
 			winnerID = fact.ID
 		}
-		if fact.Key == "service-status-a" {
+		if fact.Key == "target/service-status-a" {
 			loserID = fact.ID
 		}
 	}

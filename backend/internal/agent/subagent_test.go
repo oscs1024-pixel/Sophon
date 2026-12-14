@@ -33,7 +33,93 @@ func newSubAgentTestService(t *testing.T) *Service {
 	if err != nil {
 		t.Fatalf("创建 Agent 服务失败: %v", err)
 	}
+	t.Cleanup(func() {
+		service.orchestrationMu.Lock()
+		conversationIDs := make([]string, 0, len(service.orchestrations))
+		for conversationID := range service.orchestrations {
+			conversationIDs = append(conversationIDs, conversationID)
+		}
+		service.orchestrationMu.Unlock()
+		for _, conversationID := range conversationIDs {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_, _ = service.StopConversationOrchestration(ctx, conversationID)
+			cancel()
+		}
+	})
 	return service
+}
+
+func markProjectAssetsHTTPReadyForTest(
+	t *testing.T,
+	db *database.DB,
+	projectID string,
+	ownerUserID string,
+) {
+	t.Helper()
+	now := time.Now().UTC().Unix()
+	if _, err := db.ExecContext(
+		context.Background(),
+		`INSERT INTO asset_http_profiles (
+			project_id, asset_id, owner_user_id, probe_state, probe_rule_version,
+			created_at, updated_at
+		)
+		SELECT project_id, id, owner_user_id, ?, ?, ?, ?
+		FROM assets
+		WHERE project_id = ? AND owner_user_id = ?
+		  AND LOWER(TRIM(kind)) IN ('url', 'domain', 'ip', 'host')
+		ON CONFLICT(project_id, asset_id) DO UPDATE SET
+			probe_state = excluded.probe_state,
+			probe_rule_version = excluded.probe_rule_version,
+			updated_at = excluded.updated_at`,
+		database.AssetHTTPProbeReady,
+		database.AssetHTTPProbeRuleVersion,
+		now,
+		now,
+		projectID,
+		ownerUserID,
+	); err != nil {
+		t.Fatalf("标记 Agent 测试资产 HTTP 探测完成失败: %v", err)
+	}
+}
+
+func TestPersistedWorkerCompletionStatus(t *testing.T) {
+	service := newSubAgentTestService(t)
+	ctx := execctx.WithProjectID(context.Background(), "project-worker-completion")
+	now := time.Now().UTC()
+	if err := service.db.CreateProject(ctx, database.Project{
+		ID: "project-worker-completion", OwnerUserID: "user-1", Name: "Worker 完成状态",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for hypothesisID, status := range map[string]string{
+		"hypothesis-clean":      "tested_clean",
+		"hypothesis-suspicious": "suspicious",
+		"hypothesis-stopped":    "stopped",
+	} {
+		if _, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+			ID: hypothesisID, ProjectID: "project-worker-completion",
+			Dimension: hypothesisID, Technique: "http", Status: status,
+			CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if status := persistedWorkerCompletionStatus(
+		ctx, service, "worker", "hypothesis-clean",
+	); status != "tested_clean" {
+		t.Fatalf("已写回 Worker 应识别完成状态: %q", status)
+	}
+	if status := persistedWorkerCompletionStatus(
+		ctx, service, "worker", "hypothesis-suspicious",
+	); status != "suspicious" {
+		t.Fatalf("可疑但已写回终态的 Worker 应识别完成状态: %q", status)
+	}
+	if status := persistedWorkerCompletionStatus(
+		ctx, service, "worker", "hypothesis-stopped",
+	); status != "" {
+		t.Fatalf("用户停止状态不应被覆盖为完成: %q", status)
+	}
 }
 
 func findSubAgentTool(t *testing.T, tools []tool.BaseTool, name string) tool.InvokableTool {
@@ -82,6 +168,48 @@ func TestSubAgentToolsRegisteredWithoutRecursion(t *testing.T) {
 				t.Fatalf("子 Agent 工具 %s 不应出现在 baseTools 中", name)
 			}
 		}
+	}
+}
+
+func TestDirectedWorkerRequiresActiveAssetInCoordinatedMode(t *testing.T) {
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	assetID := "asset-directed-worker-guard"
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: assetID, ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "directed-worker", Kind: "url", Value: "https://directed.example/",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hypothesis, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ID:                   "hypothesis-directed-worker-guard",
+		ProjectID:            "project-tools",
+		AssetID:              assetID,
+		Dimension:            "定向 Worker 门禁",
+		Technique:            "http",
+		Status:               "untested",
+		OriginConversationID: "conv-tools",
+		CreatedAt:            now,
+		UpdatedAt:            now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx = withMissionExecution(ctx, missionExecution{
+		Plan:      missionPlan{Mode: missionModeAgent, Coordinated: true},
+		AgentMode: agentModeDeep,
+	})
+	execute := findSubAgentTool(t, newSubAgentTools(service), pentToolExecuteHypothesis)
+	_, err = execute.InvokableRun(ctx, `{"hypothesis_id":"`+hypothesis.ID+`"}`)
+	if err == nil || !strings.Contains(err.Error(), "尚未被协调 Worker Pool 激活") {
+		t.Fatalf("协调模式直执行未激活资产应被拒绝: %v", err)
+	}
+	unchanged, err := service.db.GetProjectTestResultByID(ctx, "project-tools", hypothesis.ID)
+	if err != nil || unchanged == nil ||
+		unchanged.Status != "untested" ||
+		unchanged.Attempts != 0 {
+		t.Fatalf("门禁拒绝后 Hypothesis 状态不应变化: %+v err=%v", unchanged, err)
 	}
 }
 
@@ -351,6 +479,33 @@ func TestStopConversationOrchestrationCancelsAndRemovesHandle(t *testing.T) {
 	}
 }
 
+func TestStopConversationOrchestrationWaitsForLaunchedPausedRun(t *testing.T) {
+	service := newSubAgentTestService(t)
+	runCtx, cancel := context.WithCancel(context.Background())
+	handle := newBackgroundOrchestration(cancel)
+	handle.markLaunched()
+	handle.setStatusLocal(database.AgentOrchestrationPaused, nil)
+	service.orchestrations = map[string]*backgroundOrchestration{
+		"conv-paused-stop": handle,
+	}
+	go func() {
+		<-runCtx.Done()
+		time.Sleep(20 * time.Millisecond)
+		handle.markDone()
+	}()
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
+	defer stopCancel()
+	stopped, err := service.StopConversationOrchestration(stopCtx, "conv-paused-stop")
+	if err != nil || !stopped {
+		t.Fatalf("停止暂停态旧编排失败: stopped=%v err=%v", stopped, err)
+	}
+	select {
+	case <-handle.done:
+	default:
+		t.Fatal("停止暂停态旧编排时未等待运行协程退出")
+	}
+}
+
 func TestReleaseAssetAfterRoundRequiresExplicitAttackPath(t *testing.T) {
 	service := newSubAgentTestService(t)
 	ctx := execctx.WithUserID(context.Background(), "user-1")
@@ -371,6 +526,7 @@ func TestReleaseAssetAfterRoundRequiresExplicitAttackPath(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建资产失败: %v", err)
 	}
+	markProjectAssetsHTTPReadyForTest(t, service.db, "project-auto-resume", "user-1")
 	if err := service.db.SyncProjectAssetWork(ctx, "project-auto-resume", "user-1"); err != nil {
 		t.Fatalf("同步资产队列失败: %v", err)
 	}
@@ -649,6 +805,7 @@ func TestArtifactStageReleasesWebAssetFocus(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建 Web 资产失败: %v", err)
 	}
+	markProjectAssetsHTTPReadyForTest(t, service.db, "project-tools", "user-1")
 	if err := service.db.SyncProjectAssetWork(ctx, "project-tools", "user-1"); err != nil {
 		t.Fatalf("同步资产队列失败: %v", err)
 	}
@@ -706,6 +863,148 @@ func TestCoordinatedWorkerLimitDefaultsToThree(t *testing.T) {
 	}
 }
 
+func TestCoordinatedActiveAssetWindowIsBoundedByWorkers(t *testing.T) {
+	service := newSubAgentTestService(t)
+	cases := []struct {
+		workers int
+		window  int
+		want    int
+	}{
+		{workers: 3, window: 0, want: 3},
+		{workers: 2, window: 0, want: 2},
+		{workers: 8, window: 0, want: 3},
+		{workers: 3, window: 1, want: 1},
+		{workers: 3, window: 5, want: 3},
+		{workers: 0, window: 0, want: 3},
+	}
+	for _, item := range cases {
+		service.cfg.AgentSubagentConcurrency = item.workers
+		service.cfg.AgentActiveAssetWindow = item.window
+		if got := service.coordinatedActiveAssetWindow(); got != item.want {
+			t.Fatalf(
+				"coordinatedActiveAssetWindow(workers=%d window=%d) = %d, want %d",
+				item.workers,
+				item.window,
+				got,
+				item.want,
+			)
+		}
+	}
+}
+
+func TestCoordinatedAssetFocusPlansEachActiveAssetBeforeRevisitingPrimary(t *testing.T) {
+	service := newSubAgentTestService(t)
+	service.cfg.AgentSubagentConcurrency = 3
+	service.cfg.AgentActiveAssetWindow = 3
+	ctx := execctx.WithConversationID(t.Context(), "conv-asset-window")
+	ctx = execctx.WithUserID(ctx, "user-1")
+	now := time.Now().UTC()
+	if err := service.db.CreateProject(ctx, database.Project{
+		ID: "project-asset-window", OwnerUserID: "user-1", Name: "资产窗口",
+		Scope:  "first.window.example\nsecond.window.example\nthird.window.example",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建项目失败: %v", err)
+	}
+	for _, item := range []database.Asset{
+		{
+			ID: "asset-window-first", ProjectID: "project-asset-window", OwnerUserID: "user-1",
+			Name: "主资产", Kind: "domain", Value: "first.window.example", Status: "active",
+			Source: database.AssetSourceScope, Criticality: "critical", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "asset-window-second", ProjectID: "project-asset-window", OwnerUserID: "user-1",
+			Name: "附属资产", Kind: "domain", Value: "second.window.example", Status: "active",
+			Source: database.AssetSourceScope, Criticality: "high", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "asset-window-third", ProjectID: "project-asset-window", OwnerUserID: "user-1",
+			Name: "窗口外资产", Kind: "domain", Value: "third.window.example", Status: "active",
+			Source: database.AssetSourceScope, Criticality: "medium", CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := service.db.CreateAsset(ctx, item); err != nil {
+			t.Fatalf("创建资产失败: %v", err)
+		}
+	}
+	markProjectAssetsHTTPReadyForTest(t, service.db, "project-asset-window", "user-1")
+	if err := service.db.SyncProjectAssetWork(ctx, "project-asset-window", "user-1"); err != nil {
+		t.Fatalf("同步资产队列失败: %v", err)
+	}
+	handle := newBackgroundOrchestration(func() {})
+	service.orchestrations = map[string]*backgroundOrchestration{"conv-asset-window": handle}
+
+	primary, err := service.coordinatedAssetFocus(ctx, "project-asset-window", nil)
+	if err != nil || primary == nil || primary.AssetID != "asset-window-first" {
+		t.Fatalf("首次领取主资产失败: %+v err=%v", primary, err)
+	}
+	if handle.primaryAsset() != primary.AssetID {
+		t.Fatalf("主资产未记录到编排句柄: %q", handle.primaryAsset())
+	}
+	needsPlanning, err := service.coordinatedAssetFocus(ctx, "project-asset-window", nil)
+	if err != nil || needsPlanning == nil || needsPlanning.AssetID != primary.AssetID {
+		t.Fatalf("主资产尚无 Hypothesis 时应先规划主资产: %+v err=%v", needsPlanning, err)
+	}
+	initialActive, err := service.db.ListActiveProjectAssetWorksForConversation(
+		ctx,
+		"project-asset-window",
+		"user-1",
+		"conv-asset-window",
+	)
+	if err != nil || len(initialActive) != 1 {
+		t.Fatalf("主资产待规划时不应提前填充窗口: %+v err=%v", initialActive, err)
+	}
+	if _, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ProjectID: "project-asset-window", AssetID: primary.AssetID,
+		Dimension: "主资产首轮任务", Technique: "http", Status: "tested_clean",
+		ExecutionState:       database.ProjectExecutionDone,
+		OutcomeState:         database.ProjectOutcomeClean,
+		OriginConversationID: "conv-asset-window", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建主资产首轮任务失败: %v", err)
+	}
+
+	secondary, err := service.coordinatedAssetFocus(ctx, "project-asset-window", nil)
+	if err != nil || secondary == nil || secondary.AssetID != "asset-window-second" {
+		t.Fatalf("主资产完成首轮后应领取第二个活动资产: %+v err=%v", secondary, err)
+	}
+	if _, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ProjectID: "project-asset-window", AssetID: secondary.AssetID,
+		Dimension: "附属资产首轮任务", Technique: "http", Status: "tested_clean",
+		ExecutionState:       database.ProjectExecutionDone,
+		OutcomeState:         database.ProjectOutcomeClean,
+		OriginConversationID: "conv-asset-window", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建附属资产首轮任务失败: %v", err)
+	}
+	third, err := service.coordinatedAssetFocus(ctx, "project-asset-window", nil)
+	if err != nil || third == nil || third.AssetID != "asset-window-third" {
+		t.Fatalf("第三个活动资产应获得首轮规划机会: %+v err=%v", third, err)
+	}
+	if _, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ProjectID: "project-asset-window", AssetID: third.AssetID,
+		Dimension: "第三个资产首轮任务", Technique: "http", Status: "tested_clean",
+		ExecutionState:       database.ProjectExecutionDone,
+		OutcomeState:         database.ProjectOutcomeClean,
+		OriginConversationID: "conv-asset-window", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建第三个资产首轮任务失败: %v", err)
+	}
+	active, err := service.db.ListActiveProjectAssetWorksForConversation(
+		ctx,
+		"project-asset-window",
+		"user-1",
+		"conv-asset-window",
+	)
+	if err != nil || len(active) != 3 {
+		t.Fatalf("会话活跃资产窗口错误: %+v err=%v", active, err)
+	}
+	revisited, err := service.coordinatedAssetFocus(ctx, "project-asset-window", nil)
+	if err != nil || revisited == nil || revisited.AssetID != primary.AssetID {
+		t.Fatalf("所有活动资产完成首轮后应回落主资产深入: %+v err=%v", revisited, err)
+	}
+}
+
 func TestCoordinatedWorkerSlotRestartsAfterUnexpectedExit(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -740,6 +1039,36 @@ func TestCoordinatedWorkerSlotRestartsAfterUnexpectedExit(t *testing.T) {
 	}
 }
 
+func TestCoordinatedPlannerTaskUsesDirectPlannerTools(t *testing.T) {
+	task := coordinatedPlannerTask(missionPlan{
+		Objective:          "验证入口鉴权边界",
+		CompletionCriteria: "关键入口均有证据结论",
+	})
+	for _, want := range []string{
+		"PlanningBrief",
+		"MissionEvent",
+		"planner_add_intents",
+		"project_prove_goal",
+		"planner_todo_",
+		"最多补查 2 次",
+		"不要调用 project_submit_planning_decision",
+	} {
+		if !strings.Contains(task, want) {
+			t.Fatalf("Planner 动态任务缺少直接工具契约 %q: %s", want, task)
+		}
+	}
+	for _, forbidden := range []string{
+		"新增可执行 Intent",
+		"依据本轮 Trigger",
+		"对运行中 Worker 纠偏",
+		"必须调用 project_submit_planning_decision",
+	} {
+		if strings.Contains(task, forbidden) {
+			t.Fatalf("Planner 动态任务不应包含旧架构指令 %q: %s", forbidden, task)
+		}
+	}
+}
+
 func TestPruneDeferredAssetsReleasesReopenedAsset(t *testing.T) {
 	service := newSubAgentTestService(t)
 	now := time.Now().UTC()
@@ -767,6 +1096,7 @@ func TestPruneDeferredAssetsReleasesReopenedAsset(t *testing.T) {
 			t.Fatalf("创建资产失败: %v", err)
 		}
 	}
+	markProjectAssetsHTTPReadyForTest(t, service.db, "project-deferred-reopen", "user-1")
 	if err := service.db.SyncProjectAssetWork(ctx, "project-deferred-reopen", "user-1"); err != nil {
 		t.Fatalf("同步资产队列失败: %v", err)
 	}
@@ -864,6 +1194,7 @@ func TestSwitchCoordinatedAssetFocusPausesRunningAndResumesOnRefocus(t *testing.
 			t.Fatalf("创建资产失败: %v", err)
 		}
 	}
+	markProjectAssetsHTTPReadyForTest(t, service.db, "project-priority-focus", "user-1")
 	if err := service.db.SyncProjectAssetWork(ctx, "project-priority-focus", "user-1"); err != nil {
 		t.Fatalf("同步资产队列失败: %v", err)
 	}
@@ -1059,16 +1390,8 @@ func TestPlannerModelFailureReturnsRecoverableGlobalError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	foundFinal := false
-	for _, item := range latest {
-		if item.RecordType == database.AgentTaskRecordFinal &&
-			item.Status == database.AgentTaskStatusFailed {
-			foundFinal = true
-			break
-		}
-	}
-	if !foundFinal {
-		t.Fatalf("Planner 运行失败后应写入 failed 终态: %+v", latest)
+	if len(latest) != 0 {
+		t.Fatalf("Planner 不应写入任务记忆终态: %+v", latest)
 	}
 }
 
@@ -1310,6 +1633,57 @@ func TestResumeProjectRestoresPausedOrchestrationAndHypotheses(t *testing.T) {
 	if err != nil || len(hypotheses) != 1 {
 		t.Fatalf("暂停假设未恢复: %+v err=%v", hypotheses, err)
 	}
+	if hypotheses[0].OriginConversationID != "conv-resume-all" {
+		t.Fatalf("无归属暂停任务未接管到恢复编排会话: %+v", hypotheses[0])
+	}
+}
+
+func TestRestorePausedWorkForConversationMakesLegacyTaskClaimable(t *testing.T) {
+	service := newSubAgentTestService(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := service.db.CreateProject(ctx, database.Project{
+		ID: "project-resume-claim", OwnerUserID: "user-1", Name: "恢复领取",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建项目失败: %v", err)
+	}
+	if err := service.db.CreateConversation(ctx, database.Conversation{
+		ID: "conv-resume-claim", OwnerUserID: "user-1", ProjectID: "project-resume-claim",
+		Title: "恢复领取", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建会话失败: %v", err)
+	}
+	item, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ProjectID: "project-resume-claim", Dimension: "历史暂停任务", Technique: "resume",
+		Status: "paused", ExecutionState: database.ProjectExecutionPaused,
+		StateReason: projectPauseReasonPrefix + "项目已暂停", CreatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("创建暂停任务失败: %v", err)
+	}
+	if err := service.restorePausedWorkForConversation(
+		ctx,
+		"project-resume-claim",
+		"conv-resume-claim",
+		"run-resume-claim",
+	); err != nil {
+		t.Fatalf("恢复暂停任务失败: %v", err)
+	}
+	restored, err := service.db.GetProjectTestResultByID(ctx, "project-resume-claim", item.ID)
+	if err != nil || restored == nil ||
+		restored.Status != "untested" ||
+		restored.OriginConversationID != "conv-resume-claim" {
+		t.Fatalf("暂停任务未恢复为当前会话可领取状态: %+v err=%v", restored, err)
+	}
+	claimed, err := service.db.ClaimNextProjectHypothesisForConversation(
+		ctx,
+		"project-resume-claim",
+		"conv-resume-claim",
+	)
+	if err != nil || claimed == nil || claimed.ID != item.ID {
+		t.Fatalf("恢复后的任务无法被当前会话 Worker 领取: %+v err=%v", claimed, err)
+	}
 }
 
 func TestResumeProjectRestoresAllPausedOrchestrationsAndHonorsConcurrency(t *testing.T) {
@@ -1465,6 +1839,12 @@ func TestFastModeHidesDelegationButKeepsDirectTools(t *testing.T) {
 	if fastNames[orchestratorControlToolName] {
 		t.Fatal("Fast 模式不应暴露 Planner/Worker 编排控制")
 	}
+	if fastNames[plannerAddIntentsToolName] {
+		t.Fatal("Fast 模式不应暴露 Planner 专用意图工具")
+	}
+	if fastNames[planningDecisionToolName] {
+		t.Fatal("Fast 模式不应暴露 Planner 专用 PlanningDecision")
+	}
 
 	deepNames := map[string]bool{}
 	for _, item := range service.activeToolsForMode(ctx, agentModeDeep) {
@@ -1477,6 +1857,12 @@ func TestFastModeHidesDelegationButKeepsDirectTools(t *testing.T) {
 		if !deepNames[name] {
 			t.Fatalf("Deep Path 缺少子 Agent 工具 %s", name)
 		}
+	}
+	if deepNames[plannerAddIntentsToolName] {
+		t.Fatal("协调模式主 Agent 不应直接使用 Planner 专用意图工具")
+	}
+	if deepNames[planningDecisionToolName] {
+		t.Fatal("协调模式主 Agent 不应直接使用 Planner 专用 PlanningDecision")
 	}
 }
 
@@ -1570,7 +1956,7 @@ func TestPauseOrchestrationForFastMode(t *testing.T) {
 	}
 }
 
-func TestCoordinatedMissionKeepsAllNonLocalMainAgentTools(t *testing.T) {
+func TestCoordinatedMissionKeepsOnlyObservationAndSteeringTools(t *testing.T) {
 	service := newSubAgentTestService(t)
 	ctx := withMissionExecution(context.Background(), missionExecution{
 		Plan:      missionPlan{Mode: missionModeAgent, Coordinated: true},
@@ -1597,11 +1983,6 @@ func TestCoordinatedMissionKeepsAllNonLocalMainAgentTools(t *testing.T) {
 		"project_add_hint",
 		"project_record_fact",
 		"project_graph_overview",
-		pentToolPlanHypotheses,
-		pentToolExecuteHypothesis,
-		pentToolExecute,
-		"project_start_hypothesis",
-		"project_complete_hypothesis",
 	} {
 		if !names[name] {
 			t.Fatalf("协调模式主 Agent 缺少操舵工具 %s", name)
@@ -1614,9 +1995,18 @@ func TestCoordinatedMissionKeepsAllNonLocalMainAgentTools(t *testing.T) {
 		"java_decompile",
 		"job",
 		"tool_run",
+		pentToolPlanHypotheses,
+		pentToolExecuteHypothesis,
+		pentToolExecute,
+		"project_start_hypothesis",
+		"project_complete_hypothesis",
+		mcpUseToolName,
+		readSkillToolName,
+		internetSearchToolName,
+		"http_request",
 	} {
 		if names[name] {
-			t.Fatalf("协调模式主 Agent 不应保留本地执行工具 %s", name)
+			t.Fatalf("协调模式主 Agent 不应保留执行/探索工具 %s", name)
 		}
 	}
 
@@ -1686,6 +2076,11 @@ func TestWorkerUsesExplicitMethodRecommendationsWithoutTaskProfileGate(t *testin
 	if strings.Contains(plannerInstruction, rolePrompt) {
 		t.Fatalf("Planner system 指令不应包含 Task Profile: %s", plannerInstruction)
 	}
+	for _, forbidden := range []string{"任务工作记忆纪律：", "项目工具能力（按需使用，不是完成条件）"} {
+		if strings.Contains(plannerInstruction, forbidden) {
+			t.Fatalf("Planner 不应注入通用子 Agent 提示 %q: %s", forbidden, plannerInstruction)
+		}
+	}
 	plannerContext := service.taskProfileBrief(plannerCtx)
 	for _, want := range []string{rolePrompt, "不改变系统 Agent 身份", "<task-profile-reference>"} {
 		if !strings.Contains(plannerContext, want) {
@@ -1716,6 +2111,14 @@ func TestWorkerUsesExplicitMethodRecommendationsWithoutTaskProfileGate(t *testin
 	instruction := newSubAgentRunner(service).instruction(workerCtx)
 	if strings.Contains(instruction, "本次推荐方法包") {
 		t.Fatalf("Worker system 指令不应包含方法包摘要: %s", instruction)
+	}
+	if !strings.Contains(instruction, "任务工作记忆纪律：") {
+		t.Fatalf("Worker 应注入任务工作记忆纪律: %s", instruction)
+	}
+	for _, forbidden := range []string{"项目工具能力（按需使用，不是完成条件）"} {
+		if strings.Contains(instruction, forbidden) {
+			t.Fatalf("Worker 不应注入通用子 Agent 提示 %q: %s", forbidden, instruction)
+		}
 	}
 	workerContext := service.workerSkillRecommendationBrief(workerCtx)
 	for _, want := range []string{"skill-one", "技能一说明", "<worker-method-recommendations>"} {
@@ -1800,6 +2203,8 @@ func TestStreamErrorRetryable(t *testing.T) {
 		},
 		{name: "context canceled", err: context.Canceled, want: false},
 		{name: "context deadline", err: context.DeadlineExceeded, want: false},
+		{name: "subagent model timeout", err: errSubagentModelTimeout, want: true},
+		{name: "unexecuted tool call text", err: errSubagentUnexecutedToolCall, want: true},
 		{name: "content policy", err: errors.New("上游模型网关内容安全拒绝"), want: false},
 		{name: "auth", err: errors.New("status code: 403 Forbidden"), want: false},
 		{
@@ -1816,6 +2221,56 @@ func TestStreamErrorRetryable(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			if got := streamErrorRetryable(test.err); got != test.want {
 				t.Fatalf("retryable=%v want=%v err=%v", got, test.want, test.err)
+			}
+		})
+	}
+}
+
+func TestClassifySubagentTimeout(t *testing.T) {
+	expiredCtx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	tests := []struct {
+		name             string
+		ctx              context.Context
+		runErr           error
+		wantTimeBudget   bool
+		wantModelRequest bool
+	}{
+		{
+			name:           "worker budget deadline",
+			ctx:            expiredCtx,
+			runErr:         context.DeadlineExceeded,
+			wantTimeBudget: true,
+		},
+		{
+			name:             "model deadline with live worker context",
+			ctx:              context.Background(),
+			runErr:           context.DeadlineExceeded,
+			wantModelRequest: true,
+		},
+		{
+			name:             "classified model timeout",
+			ctx:              context.Background(),
+			runErr:           errSubagentModelTimeout,
+			wantModelRequest: true,
+		},
+		{
+			name:   "ordinary model error",
+			ctx:    context.Background(),
+			runErr: errors.New("status code: 503"),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			timeBudget, modelRequest := classifySubagentTimeout(test.ctx, test.runErr)
+			if timeBudget != test.wantTimeBudget || modelRequest != test.wantModelRequest {
+				t.Fatalf(
+					"classifySubagentTimeout() = (%v, %v), want (%v, %v)",
+					timeBudget,
+					modelRequest,
+					test.wantTimeBudget,
+					test.wantModelRequest,
+				)
 			}
 		})
 	}
@@ -1954,20 +2409,170 @@ func TestRequeueAfterModelFailureDoesNotConsumeExecutionAttempt(t *testing.T) {
 }
 
 func TestSubagentTerminalDetailHidesContextCanceled(t *testing.T) {
-	detail := subagentTerminalDetail(context.Canceled, "paused")
-	if !strings.Contains(detail, "暂停") || strings.Contains(detail, "context canceled") {
-		t.Fatalf("暂停状态不应暴露原始取消错误: %q", detail)
+	control := &workerControl{
+		paused:       true,
+		pauseReason:  "asset_focus_switch",
+		pauseMessage: "优先资产从 asset-a 切换到 asset-b",
 	}
-	if detail := subagentTerminalDetail(context.Canceled, "stopped"); !strings.Contains(detail, "停止") {
+	detail := subagentTerminalDetail(context.Background(), control, context.Canceled, "paused")
+	if !strings.Contains(detail, "暂停") ||
+		!strings.Contains(detail, "asset-a") ||
+		strings.Contains(detail, "context canceled") {
+		t.Fatalf("暂停状态未保留具体原因: %q", detail)
+	}
+	if detail := subagentTerminalDetail(context.Background(), nil, context.Canceled, "stopped"); !strings.Contains(detail, "停止") {
 		t.Fatalf("停止状态错误: %q", detail)
 	}
-	if detail := subagentTerminalDetail(errors.New("real failure"), "failed"); detail != "" {
+	if detail := subagentTerminalDetail(context.Background(), nil, errors.New("real failure"), "failed"); detail != "" {
 		t.Fatalf("普通失败应保留原始错误分类路径: %q", detail)
+	}
+	for _, runErr := range []error{
+		context.Canceled,
+		fmt.Errorf("failed to receive stream chunk: %w", context.Canceled),
+		fmt.Errorf("[NodeRunError] call MCP tool exec: %w", context.Canceled),
+	} {
+		result := subagentCancellationResult(context.Background(), runErr)
+		if strings.Contains(result, "context canceled") ||
+			strings.Contains(result, "执行失败") ||
+			!strings.Contains(result, "暂停") {
+			t.Fatalf("取消错误未转换为暂停结果: %q", result)
+		}
+	}
+	timeoutCtx, timeoutCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer timeoutCancel()
+	if detail := subagentTerminalDetail(timeoutCtx, nil, context.DeadlineExceeded, "failed"); !strings.Contains(detail, "超时") {
+		t.Fatalf("Worker 超时应写入明确原因: %q", detail)
 	}
 	detail = workerStoppedDetail("planner_stopped", "回收槽位，转入更高优先级利用链")
 	if !strings.Contains(detail, "停止原因") ||
 		!strings.Contains(detail, "回收槽位，转入更高优先级利用链") {
 		t.Fatalf("停止原因未写入生命周期详情: %q", detail)
+	}
+}
+
+func TestLooksLikeUnexecutedToolCall(t *testing.T) {
+	for _, text := range []string{
+		`<function=http_request><parameter=url>https://example.com</parameter></function>`,
+		`<tool_call>{"name":"http_request"}</tool_call>`,
+	} {
+		if !looksLikeUnexecutedToolCall(text) {
+			t.Fatalf("应识别伪工具调用: %s", text)
+		}
+	}
+	for _, text := range []string{
+		`已调用 http_request 获取响应，状态码 200。`,
+		`代码示例：<script>alert(1)</script>`,
+		`工具调用已完成。`,
+	} {
+		if looksLikeUnexecutedToolCall(text) {
+			t.Fatalf("正常总结不应识别为伪工具调用: %s", text)
+		}
+	}
+}
+
+func TestWorkerTimeoutStatePersistsFinalSummary(t *testing.T) {
+	service := newSubAgentTestService(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := service.db.CreateProject(ctx, database.Project{
+		ID: "project-timeout-summary", OwnerUserID: "user-1", Name: "超时总结",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建项目失败: %v", err)
+	}
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-timeout-summary", ProjectID: "project-timeout-summary",
+		OwnerUserID: "user-1", Name: "timeout.example", Kind: "domain",
+		Value: "timeout.example", Status: "active",
+		Source: database.AssetSourceManual, Criticality: "medium",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建资产失败: %v", err)
+	}
+	hypothesis, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ID: "hypothesis-timeout-summary", ProjectID: "project-timeout-summary",
+		AssetID: "asset-timeout-summary", Dimension: "timeout", Technique: "test",
+		Status: "running", ExecutionState: database.ProjectExecutionRunning,
+		CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("创建假设失败: %v", err)
+	}
+	service.markCoordinatedHypothesisState(
+		ctx,
+		*hypothesis,
+		database.ProjectExecutionExhausted,
+		database.ProjectOutcomeUnknown,
+		"worker_time_budget_exhausted",
+		"已完成测试 A、B；未完成 C；关键证据 D。",
+		"",
+	)
+	current, err := service.db.GetProjectTestResultByID(
+		ctx,
+		"project-timeout-summary",
+		"hypothesis-timeout-summary",
+	)
+	if err != nil {
+		t.Fatalf("读取超时假设失败: %v", err)
+	}
+	if current.ExecutionState != database.ProjectExecutionExhausted ||
+		current.StateReason != "worker_time_budget_exhausted" ||
+		!strings.Contains(current.Result, "关键证据 D") {
+		t.Fatalf("Worker 超时终态未保留总结: %+v", current)
+	}
+}
+
+func TestWorkerTimeoutStatePersistsWithCanceledContext(t *testing.T) {
+	service := newSubAgentTestService(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := service.db.CreateProject(ctx, database.Project{
+		ID: "project-timeout-canceled", OwnerUserID: "user-1", Name: "超时取消",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建项目失败: %v", err)
+	}
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-timeout-canceled", ProjectID: "project-timeout-canceled",
+		OwnerUserID: "user-1", Name: "timeout-canceled.example", Kind: "domain",
+		Value: "timeout-canceled.example", Status: "active",
+		Source: database.AssetSourceManual, Criticality: "medium",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建资产失败: %v", err)
+	}
+	hypothesis, err := service.db.UpsertProjectTestResult(ctx, database.ProjectTestResult{
+		ID: "hypothesis-timeout-canceled", ProjectID: "project-timeout-canceled",
+		AssetID: "asset-timeout-canceled", Dimension: "timeout", Technique: "test",
+		Status: "running", ExecutionState: database.ProjectExecutionRunning,
+		CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatalf("创建假设失败: %v", err)
+	}
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	service.markCoordinatedHypothesisState(
+		canceledCtx,
+		*hypothesis,
+		database.ProjectExecutionExhausted,
+		database.ProjectOutcomeUnknown,
+		"worker_time_budget_exhausted",
+		"已保留超时前结果。",
+		"",
+	)
+	current, err := service.db.GetProjectTestResultByID(
+		ctx,
+		"project-timeout-canceled",
+		"hypothesis-timeout-canceled",
+	)
+	if err != nil {
+		t.Fatalf("读取超时假设失败: %v", err)
+	}
+	if current.ExecutionState != database.ProjectExecutionExhausted ||
+		current.StateReason != "worker_time_budget_exhausted" ||
+		!strings.Contains(current.Result, "已保留超时前结果") {
+		t.Fatalf("取消上下文下 Worker 终态未写回: %+v", current)
 	}
 }
 
@@ -2135,7 +2740,7 @@ func TestWorkerWaitingForConcurrencyDoesNotCountAsStarted(t *testing.T) {
 	}
 }
 
-func TestCoordinatedWorkerKeepsHypothesisLeaseDuringRun(t *testing.T) {
+func TestCoordinatedWorkerConvergesMissingTerminalWriteback(t *testing.T) {
 	service := newSubAgentTestService(t)
 	now := time.Now().UTC()
 	if err := service.db.CreateProject(t.Context(), database.Project{
@@ -2166,7 +2771,7 @@ func TestCoordinatedWorkerKeepsHypothesisLeaseDuringRun(t *testing.T) {
 	ctx = execctx.WithMessageID(ctx, "msg-worker-lease")
 	ctx = execctx.WithProjectID(ctx, "project-worker-lease")
 	ctx = withWorkerExecutionAttempt(ctx, claimed.Attempts, workerStreamAttempts)
-	if _, err := service.subagents.runWithOptions(
+	result, err := service.subagents.runWithOptions(
 		ctx,
 		"审计上传路径并写回结论",
 		subagentModeExecute,
@@ -2177,16 +2782,37 @@ func TestCoordinatedWorkerKeepsHypothesisLeaseDuringRun(t *testing.T) {
 		claimed.ID,
 		"上传路径审计",
 		nil,
-	); err == nil || !strings.Contains(err.Error(), "未将假设") {
-		t.Fatalf("测试 Worker 应按预期返回未写回终态错误: %v", err)
+	)
+	if err != nil {
+		t.Fatalf("Worker 未写回终态时平台应自动收敛: %v", err)
+	}
+	if strings.TrimSpace(result) == "" {
+		t.Fatal("Worker 最终总结不应丢失")
 	}
 	current, err := service.db.GetProjectTestResultByID(t.Context(), "project-worker-lease", item.ID)
 	if err != nil || current == nil {
 		t.Fatalf("读取假设失败: %+v err=%v", current, err)
 	}
-	if current.ExecutionState != database.ProjectExecutionRunning {
-		t.Fatalf("协调 Worker 运行期间必须保留 running 租约: %+v", current)
+	if current.ExecutionState != database.ProjectExecutionExhausted ||
+		current.OutcomeState != database.ProjectOutcomeUnknown ||
+		current.StateReason != "worker_terminal_writeback_missing" ||
+		strings.TrimSpace(current.Result) != strings.TrimSpace(result) {
+		t.Fatalf("Worker 未写回终态时平台收敛结果错误: %+v", current)
 	}
+	sessions, err := service.db.ListAgentSessions(ctx, "conv-worker-lease")
+	if err != nil {
+		t.Fatalf("读取 Worker Session 失败: %v", err)
+	}
+	for _, session := range sessions {
+		if session.HypothesisID != item.ID {
+			continue
+		}
+		if session.Status != "completed" {
+			t.Fatalf("平台收敛后 Worker Session 不应标记失败: %+v", session)
+		}
+		return
+	}
+	t.Fatal("未找到 Worker Session")
 }
 
 func traceString(value interface{}) string {

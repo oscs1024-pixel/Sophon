@@ -61,7 +61,7 @@ func TestProjectSituationIncludesGoalsIntentsFactsFindings(t *testing.T) {
 		"已知凭据与账号",
 		"admin/123456",
 		"事实索引",
-		"目标IP",
+		"note/目标ip",
 		"漏洞摘要",
 		"[critical/open/observed]",
 		"SQL 注入",

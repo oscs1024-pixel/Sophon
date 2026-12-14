@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"sort"
 	"strings"
 	"time"
@@ -44,15 +45,17 @@ func (db *DB) SyncProjectGraph(ctx context.Context, project Project) (GraphSyncR
 		byKey[graphNodeKey(node.Kind, node.Title, node.SourceRefID, node.AssetID)] = &node
 	}
 	edgeSet := make(map[string]bool, len(existingEdges))
+	incomingEdges := make(map[string]bool, len(existingEdges))
 	for _, edge := range existingEdges {
 		edgeSet[graphEdgeKey(edge.SrcID, edge.DstID, edge.Rel)] = true
+		incomingEdges[graphIncomingEdgeKey(edge.DstID, edge.Rel)] = true
 	}
 	now := time.Now().UTC()
-	if _, err := db.expireDerivedProjectIntents(ctx, project.ID, now); err != nil {
-		return result, err
-	}
+	changedNodes := make(map[string]*GraphNode)
+	newNodeIDs := make(map[string]bool)
+	newEdges := make([]GraphEdge, 0)
 
-	ensureNode := func(
+	ensureNodeWithSource := func(
 		kind string,
 		title string,
 		detail string,
@@ -61,6 +64,7 @@ func (db *DB) SyncProjectGraph(ctx context.Context, project Project) (GraphSyncR
 		assetID string,
 		confidence int,
 		sourceRefID string,
+		source string,
 	) (*GraphNode, error) {
 		title = strings.TrimSpace(title)
 		if title == "" {
@@ -101,15 +105,14 @@ func (db *DB) SyncProjectGraph(ctx context.Context, project Project) (GraphSyncR
 			}
 			if changed {
 				existing.UpdatedAt = now
-				if err := db.UpdateProjectGraphNode(ctx, *existing); err != nil {
-					return nil, err
-				}
-				result.UpdatedNodes++
+				changedNodes[existing.ID] = existing
 			}
 			return existing, nil
 		}
-		source := "auto-sync"
-		if sourceRefID != "" {
+		if source == "" {
+			source = "auto-sync"
+		}
+		if source == "auto-sync" && sourceRefID != "" {
 			source = "vulnerability"
 		}
 		node := &GraphNode{
@@ -127,17 +130,33 @@ func (db *DB) SyncProjectGraph(ctx context.Context, project Project) (GraphSyncR
 			CreatedAt:   now,
 			UpdatedAt:   now,
 		}
-		saved, err := db.UpsertProjectGraphNode(ctx, *node)
-		if err != nil {
-			return nil, err
-		}
-		byKey[key] = saved
-		allNodes = append(allNodes, saved)
-		// 并发同步下 upsert 可能命中已存在的节点（id 不同），此时不计入新增。
-		if saved.ID == node.ID {
-			result.CreatedNodes++
-		}
-		return saved, nil
+		byKey[key] = node
+		allNodes = append(allNodes, node)
+		changedNodes[node.ID] = node
+		newNodeIDs[node.ID] = true
+		return node, nil
+	}
+	ensureNode := func(
+		kind string,
+		title string,
+		detail string,
+		status string,
+		severity string,
+		assetID string,
+		confidence int,
+		sourceRefID string,
+	) (*GraphNode, error) {
+		return ensureNodeWithSource(
+			kind,
+			title,
+			detail,
+			status,
+			severity,
+			assetID,
+			confidence,
+			sourceRefID,
+			"",
+		)
 	}
 
 	latestOfKind := func(assetID string, kinds ...string) *GraphNode {
@@ -177,11 +196,9 @@ func (db *DB) SyncProjectGraph(ctx context.Context, project Project) (GraphSyncR
 			Rel:       rel,
 			CreatedAt: now,
 		}
-		if err := db.CreateProjectGraphEdge(ctx, edge); err != nil {
-			return err
-		}
+		newEdges = append(newEdges, edge)
 		edgeSet[key] = true
-		result.CreatedEdges++
+		incomingEdges[graphIncomingEdgeKey(dst.ID, rel)] = true
 		return nil
 	}
 
@@ -203,24 +220,19 @@ func (db *DB) SyncProjectGraph(ctx context.Context, project Project) (GraphSyncR
 	for _, constraint := range brief.Constraints {
 		sourceRefID := ProjectConstraintRef(constraint)
 		constraintRefs[sourceRefID] = true
-		constraintNode, err := db.UpsertProjectGraphNode(ctx, GraphNode{
-			ID:          newID(),
-			ProjectID:   project.ID,
-			Kind:        "fact",
-			Title:       "安全约束",
-			Detail:      constraint,
-			Status:      "confirmed",
-			Confidence:  100,
-			Source:      "project-constraint",
-			SourceRefID: sourceRefID,
-			CreatedAt:   now,
-			UpdatedAt:   now,
-		})
+		constraintNode, err := ensureNodeWithSource(
+			"fact",
+			"安全约束",
+			constraint,
+			"confirmed",
+			"",
+			"",
+			100,
+			sourceRefID,
+			"project-constraint",
+		)
 		if err != nil {
 			return result, err
-		}
-		if !containsGraphNode(allNodes, constraintNode.ID) {
-			allNodes = append(allNodes, constraintNode)
 		}
 		if err := ensureEdge(begin, constraintNode, "blocks"); err != nil {
 			return result, err
@@ -232,10 +244,7 @@ func (db *DB) SyncProjectGraph(ctx context.Context, project Project) (GraphSyncR
 		}
 		node.Status = "dismissed"
 		node.UpdatedAt = now
-		if err := db.UpdateProjectGraphNode(ctx, node); err != nil {
-			return result, err
-		}
-		result.UpdatedNodes++
+		changedNodes[node.ID] = &node
 	}
 
 	facts, err := db.ListProjectFacts(ctx, project.ID)
@@ -287,7 +296,8 @@ func (db *DB) SyncProjectGraph(ctx context.Context, project Project) (GraphSyncR
 		}
 	}
 
-	// 补入边：优先挂到意图，其次目标，最后起点。
+	// 事实和漏洞只保留显式写入的因果边；没有来源时保持独立，
+	// 不能把“最近一个意图”误当成实际产出者。
 	for _, node := range allNodes {
 		var rel string
 		var anchor *GraphNode
@@ -295,21 +305,14 @@ func (db *DB) SyncProjectGraph(ctx context.Context, project Project) (GraphSyncR
 		case "intent":
 			rel, anchor = "plans", latestOfKind(node.AssetID, "goal")
 		case "fact":
-			if hasIncomingGraphEdge(edgeSet, node.ID, "yields") ||
-				hasIncomingGraphEdge(edgeSet, node.ID, "blocks") {
-				continue
-			}
-			rel, anchor = "yields", latestOfKind(node.AssetID, "intent", "goal")
+			continue
 		case "finding":
-			if hasIncomingGraphEdge(edgeSet, node.ID, "proves") {
-				continue
-			}
-			rel, anchor = "proves", latestOfKind(node.AssetID, "intent", "goal")
+			continue
 		case "hint":
-			if hasIncomingGraphEdge(edgeSet, node.ID, "hints") {
+			if incomingEdges[graphIncomingEdgeKey(node.ID, "hints")] {
 				continue
 			}
-			rel, anchor = "hints", latestOfKind(node.AssetID, "goal", "intent")
+			rel, anchor = "hints", latestOfKind(node.AssetID, "goal")
 		default:
 			continue
 		}
@@ -320,7 +323,122 @@ func (db *DB) SyncProjectGraph(ctx context.Context, project Project) (GraphSyncR
 			return result, err
 		}
 	}
+
+	if len(changedNodes) == 0 && len(newEdges) == 0 {
+		if _, err := db.expireDerivedProjectIntents(ctx, project.ID, now); err != nil {
+			return result, err
+		}
+		return result, nil
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return result, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_graph_nodes
+		 SET status = 'stopped',
+			detail = CASE
+				WHEN TRIM(detail) = '' THEN '系统派生意图超过 7 天未推进，已自动停止。'
+				ELSE detail || char(10) || '系统派生意图超过 7 天未推进，已自动停止。'
+			END,
+			updated_at = ?
+		 WHERE project_id = ?
+		   AND kind = 'intent'
+		   AND source IN ('blocked-follow-up', 'finding-follow-up')
+		   AND status IN ('open', 'capacity_blocked')
+		   AND created_at < ?`,
+		now.UTC().Unix(),
+		project.ID,
+		now.Add(-derivedIntentTTL).UTC().Unix(),
+	); err != nil {
+		return result, err
+	}
+
+	nodeIDs := make([]string, 0, len(changedNodes))
+	for id := range changedNodes {
+		nodeIDs = append(nodeIDs, id)
+	}
+	sort.Strings(nodeIDs)
+	actualIDs := make(map[string]string, len(nodeIDs))
+	for _, id := range nodeIDs {
+		node := changedNodes[id]
+		if newNodeIDs[id] {
+			saved, err := upsertProjectGraphNodeTx(ctx, tx, *node)
+			if err != nil {
+				return result, err
+			}
+			actualIDs[id] = saved.ID
+			if saved.ID == id {
+				result.CreatedNodes++
+			}
+			continue
+		}
+		if err := updateProjectGraphNodeTx(ctx, tx, *node); err != nil {
+			return result, err
+		}
+		actualIDs[id] = node.ID
+		result.UpdatedNodes++
+	}
+	for _, edge := range newEdges {
+		srcID := actualIDs[edge.SrcID]
+		if srcID == "" {
+			srcID = edge.SrcID
+		}
+		dstID := actualIDs[edge.DstID]
+		if dstID == "" {
+			dstID = edge.DstID
+		}
+		execResult, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO project_graph_edges (id, project_id, src_id, dst_id, rel, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(project_id, src_id, dst_id, rel) DO NOTHING`,
+			edge.ID,
+			edge.ProjectID,
+			srcID,
+			dstID,
+			edge.Rel,
+			edge.CreatedAt.Unix(),
+		)
+		if err != nil {
+			return result, err
+		}
+		affected, err := execResult.RowsAffected()
+		if err != nil {
+			return result, err
+		}
+		result.CreatedEdges += int(affected)
+	}
+	if err := tx.Commit(); err != nil {
+		return result, err
+	}
 	return result, nil
+}
+
+func updateProjectGraphNodeTx(ctx context.Context, tx *sql.Tx, item GraphNode) error {
+	result, err := tx.ExecContext(
+		ctx,
+		`UPDATE project_graph_nodes
+		 SET kind = ?, title = ?, detail = ?, status = ?, confidence = ?,
+			severity = ?, asset_id = ?, pos_x = ?, pos_y = ?, updated_at = ?
+		 WHERE id = ? AND project_id = ?`,
+		item.Kind,
+		item.Title,
+		item.Detail,
+		item.Status,
+		item.Confidence,
+		item.Severity,
+		item.AssetID,
+		item.PosX,
+		item.PosY,
+		item.UpdatedAt.Unix(),
+		item.ID,
+		item.ProjectID,
+	)
+	return requireAffected(result, err)
 }
 
 // pruneProjectGraphSingleEdges 让 intent/fact/finding/hint 各自只保留一条
@@ -344,65 +462,59 @@ func (db *DB) pruneProjectGraphSingleEdges(ctx context.Context, projectID string
 }
 
 // projectFactsForGraph 只把高价值事实物化到攻击路径：
-// 固定事实、chain/exploit/poc 上下文、显式关联意图或漏洞的事实，
-// 以及每个资产按优先级排序的前 3 条事实。其余事实保留在黑板索引中。
+// 固定事实、chain/exploit/poc 上下文、显式关联意图或漏洞的事实优先保留，
+// 剩余预算再按资产补充普通事实。其余事实保留在黑板索引中。
 func projectFactsForGraph(facts []ProjectFact) []ProjectFact {
-	grouped := make(map[string][]ProjectFact)
-	order := make([]string, 0)
-	for _, fact := range facts {
-		key := strings.TrimSpace(fact.AssetID)
-		if _, exists := grouped[key]; !exists {
-			order = append(order, key)
-		}
-		grouped[key] = append(grouped[key], fact)
-	}
-	type candidate struct {
-		fact      ProjectFact
-		highValue bool
-	}
-	candidates := make([]candidate, 0, len(facts))
-	for _, assetID := range order {
-		items := grouped[assetID]
+	sortFacts := func(items []ProjectFact) {
 		sort.SliceStable(items, func(i, j int) bool {
-			leftHigh := factMaterializationValue(items[i])
-			rightHigh := factMaterializationValue(items[j])
-			if leftHigh != rightHigh {
-				return leftHigh
-			}
 			if items[i].Priority != items[j].Priority {
 				return items[i].Priority > items[j].Priority
 			}
 			if items[i].Confidence != items[j].Confidence {
 				return items[i].Confidence > items[j].Confidence
 			}
-			return items[i].UpdatedAt.After(items[j].UpdatedAt)
+			if !items[i].UpdatedAt.Equal(items[j].UpdatedAt) {
+				return items[i].UpdatedAt.After(items[j].UpdatedAt)
+			}
+			return items[i].ID < items[j].ID
 		})
+	}
+	highValue := make([]ProjectFact, 0, len(facts))
+	grouped := make(map[string][]ProjectFact)
+	for _, fact := range facts {
+		if factMaterializationValue(fact) {
+			highValue = append(highValue, fact)
+			continue
+		}
+		key := strings.TrimSpace(fact.AssetID)
+		grouped[key] = append(grouped[key], fact)
+	}
+	sortFacts(highValue)
+	ordinary := make([]ProjectFact, 0, len(facts)-len(highValue))
+	for _, items := range grouped {
+		sortFacts(items)
 		limit := maxMaterializedFactsPerAsset
 		if len(items) < limit {
 			limit = len(items)
 		}
-		for index := 0; index < limit; index++ {
-			candidates = append(candidates, candidate{
-				fact:      items[index],
-				highValue: factMaterializationValue(items[index]),
-			})
-		}
+		ordinary = append(ordinary, items[:limit]...)
 	}
-	sort.SliceStable(candidates, func(i, j int) bool {
-		if candidates[i].highValue != candidates[j].highValue {
-			return candidates[i].highValue
+	sortFacts(ordinary)
+	result := make([]ProjectFact, 0, min(
+		maxMaterializedFactsPerProject,
+		len(highValue)+len(ordinary),
+	))
+	for _, fact := range highValue {
+		if len(result) >= maxMaterializedFactsPerProject {
+			return result
 		}
-		if candidates[i].fact.Priority != candidates[j].fact.Priority {
-			return candidates[i].fact.Priority > candidates[j].fact.Priority
-		}
-		return candidates[i].fact.Confidence > candidates[j].fact.Confidence
-	})
-	if len(candidates) > maxMaterializedFactsPerProject {
-		candidates = candidates[:maxMaterializedFactsPerProject]
+		result = append(result, fact)
 	}
-	result := make([]ProjectFact, 0, len(candidates))
-	for _, item := range candidates {
-		result = append(result, item.fact)
+	for _, fact := range ordinary {
+		if len(result) >= maxMaterializedFactsPerProject {
+			break
+		}
+		result = append(result, fact)
 	}
 	return result
 }
@@ -452,6 +564,10 @@ func graphFindingStatus(status string) string {
 
 func graphEdgeKey(srcID, dstID, rel string) string {
 	return srcID + "\x00" + dstID + "\x00" + rel
+}
+
+func graphIncomingEdgeKey(dstID, rel string) string {
+	return dstID + "\x00" + rel
 }
 
 func hasIncomingGraphEdge(edgeSet map[string]bool, dstID string, rel string) bool {

@@ -141,6 +141,7 @@ func newProjectTools(service *Service) []tool.BaseTool {
 		service.assetCloseoutTool(),
 		service.planHypothesesTool(),
 		service.submitPlanningDecisionTool(),
+		service.plannerAddIntentsTool(),
 		service.startHypothesisTool(),
 		service.completeHypothesisTool(),
 		service.recheckHypothesisTool(),
@@ -160,6 +161,7 @@ func newProjectTools(service *Service) []tool.BaseTool {
 		service.queryMemoryTool(),
 		service.addGoalTool(),
 		service.addIntentTool(),
+		service.focusAssetTool(),
 		service.addHintTool(),
 	}
 	return append(tools, newProjectUpdateTools(service)...)
@@ -1809,6 +1811,35 @@ func (s *Service) listEvidenceGapsTool() tool.BaseTool {
 	}
 }
 
+func (s *Service) resolveProjectFactKeyForWrite(
+	ctx context.Context,
+	projectID string,
+	assetID string,
+	raw string,
+	factType string,
+	memoryKind string,
+) (string, error) {
+	original := strings.TrimSpace(raw)
+	canonical, err := normalizeProjectFactKey(original, factType, memoryKind)
+	if err != nil {
+		return "", err
+	}
+	candidates := []string{original}
+	if canonical != original {
+		candidates = append(candidates, canonical)
+	}
+	for _, candidate := range candidates {
+		fact, loadErr := s.db.GetProjectFactByKey(ctx, projectID, assetID, candidate)
+		if loadErr != nil {
+			return "", loadErr
+		}
+		if fact != nil {
+			return fact.Key, nil
+		}
+	}
+	return canonical, nil
+}
+
 func (s *Service) recordFactTool() tool.BaseTool {
 	return &jsonTool{
 		name: "project_record_fact",
@@ -1943,7 +1974,14 @@ func (s *Service) recordFactTool() tool.BaseTool {
 			if factType == "finding" || memoryKind == "finding" {
 				return "", fmt.Errorf("可交付漏洞请调用 project_report_finding；攻击链上下文请使用 chain/exploit/poc 前缀的 fact key")
 			}
-			key, err := normalizeProjectFactKey(request.Key, factType, memoryKind)
+			key, err := s.resolveProjectFactKeyForWrite(
+				ctx,
+				projectID,
+				assetID,
+				request.Key,
+				factType,
+				memoryKind,
+			)
 			if err != nil {
 				return "", err
 			}
@@ -1971,7 +2009,7 @@ func (s *Service) recordFactTool() tool.BaseTool {
 			if confidence > 100 {
 				confidence = 100
 			}
-			isDependencyFact, err := s.db.ProjectFactKeyUsedByAuditDAG(ctx, projectID, key)
+			isDependencyFact, err := s.db.ProjectFactKeyUsedByAuditDAG(ctx, projectID, assetID, key)
 			if err != nil {
 				return "", fmt.Errorf("读取审计依赖约束失败: %w", err)
 			}
@@ -2017,6 +2055,19 @@ func (s *Service) recordFactTool() tool.BaseTool {
 				observedAt = time.Unix(int64(request.ObservedAt), 0).UTC()
 			}
 			supersedes := strings.TrimSpace(request.Supersedes)
+			if supersedes != "" {
+				supersedes, err = s.resolveProjectFactKeyForWrite(
+					ctx,
+					projectID,
+					assetID,
+					supersedes,
+					"",
+					"",
+				)
+				if err != nil {
+					return "", fmt.Errorf("规范化被替代事实 key 失败: %w", err)
+				}
+			}
 			autoSupersededKey := ""
 			if supersedes == "" {
 				autoSupersededKey = s.inferredSupersedesKey(
@@ -2281,7 +2332,7 @@ func (s *Service) recordHTTPProfilesTool() tool.BaseTool {
 		desc: "兼容手工 HTTP Triage 的写回工具；优先使用内置 http_request。仅保存标题、状态码、长度、摘要和错误，不保存 Cookie、Token 或完整响应正文。",
 		params: map[string]*schema.ParameterInfo{
 			"profiles_json": stringParam(
-				`JSON 数组，例如 [{"asset_id":"asset-1","final_url":"https://a.com","status_code":200,"title":"登录后台","body_length":1234,"body_hash":"...","server":"nginx","evidence_refs":["tool:exec-1"]}]；evidence_refs 必须引用真实完成的 HTTP 探测执行`,
+				`JSON 数组，例如 [{"asset_id":"asset-1","final_url":"https://a.com","ip":"1.2.3.4","status_code":200,"title":"登录后台","body_length":1234,"body_hash":"...","server":"nginx","evidence_refs":["tool:exec-1"]}]；evidence_refs 必须引用真实完成的 HTTP 探测执行`,
 				true,
 			),
 		},
@@ -2296,6 +2347,10 @@ func (s *Service) recordHTTPProfilesTool() tool.BaseTool {
 				AssetID          string   `json:"asset_id"`
 				InputURL         string   `json:"input_url"`
 				FinalURL         string   `json:"final_url"`
+				IP               string   `json:"ip"`
+				Host             string   `json:"host"`
+				Port             flexInt  `json:"port"`
+				Scheme           string   `json:"scheme"`
 				StatusCode       flexInt  `json:"status_code"`
 				Title            string   `json:"title"`
 				BodyLength       flexInt  `json:"body_length"`
@@ -2340,6 +2395,10 @@ func (s *Service) recordHTTPProfilesTool() tool.BaseTool {
 					OwnerUserID:      userID,
 					InputURL:         input.InputURL,
 					FinalURL:         input.FinalURL,
+					IP:               input.IP,
+					Host:             input.Host,
+					Port:             int(input.Port),
+					Scheme:           input.Scheme,
 					StatusCode:       int(input.StatusCode),
 					Title:            input.Title,
 					BodyLength:       int64(input.BodyLength),
@@ -2360,6 +2419,17 @@ func (s *Service) recordHTTPProfilesTool() tool.BaseTool {
 					continue
 				}
 				if saved.ProbeState == "triage_ready" {
+					if _, finalizeErr := s.db.FinalizeProjectAssetHTTPPortfolio(
+						ctx,
+						projectID,
+						userID,
+					); finalizeErr != nil {
+						invalid++
+						continue
+					}
+					if latest, loadErr := s.db.GetAssetHTTPProfile(ctx, projectID, assetID); loadErr == nil && latest != nil {
+						saved = latest
+					}
 					ready++
 					if saved.DuplicateOfAsset != "" {
 						duplicates++
@@ -2471,10 +2541,12 @@ func (s *Service) insertAssetsTool() tool.BaseTool {
 				return "", fmt.Errorf("assets_json 不能为空数组")
 			}
 			intake := make([]AssetIntakeInput, 0, len(inputs))
-			source := database.AssetSourceBatch
-			if info, ok := execctx.Subagent(ctx); ok &&
-				strings.EqualFold(strings.TrimSpace(info.Kind), "worker") {
-				source = database.AssetSourceAgent
+			source := database.AssetSourceManual
+			if info, ok := execctx.Subagent(ctx); ok {
+				source = database.AssetSourceBatch
+				if strings.EqualFold(strings.TrimSpace(info.Kind), "worker") {
+					source = database.AssetSourceAgent
+				}
 			}
 			for _, input := range inputs {
 				kind := strings.ToLower(strings.TrimSpace(input.Kind))
@@ -3238,7 +3310,7 @@ func (s *Service) syncGraphTool() tool.BaseTool {
 func (s *Service) addIntentTool() tool.BaseTool {
 	return &jsonTool{
 		name: "project_add_intent",
-		desc: "下发一条可立即执行的攻击意图并唤醒 Worker。用户明确要求立刻测试某个目标、入口或动作时使用，priority 设为 80-100；系统会切换到该目标资产并挂起原资产运行中的 Worker，其他资产因不在焦点暂不调度。只有明确攻击路径或高概率推进未完成 Goal 的后续意图才能通过 goal_id/source_fact_id/source_finding_id 建立来源并参与资产结束后的自动唤醒。一次性查证不要自动登记新 Goal。",
+		desc: "下发一条可立即执行的攻击意图并唤醒 Worker。只创建任务，不切换当前优先资产。用户明确要求立刻测试某个目标、入口或动作时使用，priority 可设为 80-100；只有明确攻击路径或高概率推进未完成 Goal 的后续意图才能通过 goal_id/source_fact_id/source_finding_id 建立来源并参与资产结束后的自动唤醒。一次性查证不要自动登记新 Goal。",
 		params: map[string]*schema.ParameterInfo{
 			"title":             stringParam("意图标题", true),
 			"detail":            stringParam("意图说明/验证思路"),
@@ -3250,9 +3322,9 @@ func (s *Service) addIntentTool() tool.BaseTool {
 			"source_finding_id": stringParam("来源漏洞 id，建立 derived_from 关系"),
 			"success_criteria":  stringParam("成功标准/完成条件"),
 			"analysis_phase":    stringParam("源码/二进制审计阶段：inventory/mapping/analysis/verification"),
-			"requires":          stringArrayParam("依赖的 Fact key；未满足时意图进入 blocked"),
-			"produces":          stringArrayParam("该意图预期产出的 Fact key"),
-			"priority":          integerParam("调度优先级 0-100；用户明确要求的即时任务使用 80-100"),
+			"requires":          stringArrayParam("依赖 Fact：普通 key 表示当前资产，asset:<asset_id>:<key> 表示跨资产，project:<key> 表示项目级"),
+			"produces":          stringArrayParam("预期产出的 Fact：普通 key 表示当前资产，project:<key> 表示项目级；不得代其他资产声明产出"),
+			"priority":          integerParam("调度优先级 0-100；数值越高越先执行，但不会切换资产焦点"),
 		},
 		run: func(ctx context.Context, raw string) (string, error) {
 			var request struct {
@@ -3520,28 +3592,64 @@ func (s *Service) addIntentTool() tool.BaseTool {
 				)
 			}
 			s.syncProjectGraph(ctx, projectID, userID)
-			switchWarning := ""
-			if !dependencyDecision.Blocked && priority >= 80 {
-				if err := s.switchCoordinatedAssetFocus(
-					ctx,
-					projectID,
-					assetID,
-					"用户指定优先测试资产",
-				); err != nil {
-					switchWarning = "；优先资产切换失败：" + err.Error()
-				}
-			}
 			if err := s.reviveCoordinatedRuntime(ctx); err != nil {
 				return "", fmt.Errorf("启动 Coordinator 失败: %w", err)
 			}
 			return fmt.Sprintf(
-				"已写入 intent：%s（status %s，id %s，来源边 %d）%s",
+				"已写入 intent：%s（status %s，id %s，来源边 %d）",
 				intentNode.Title,
 				intentNode.Status,
 				saved.IntentID,
 				links,
-				switchWarning,
 			), nil
+		},
+	}
+}
+
+func (s *Service) focusAssetTool() tool.BaseTool {
+	return &jsonTool{
+		name: "project_focus_asset",
+		desc: "仅在用户当前消息明确要求“优先测试、先测、切换到这个资产”时使用。不得因为 Agent 自己发现高价值线索、准备新增意图或调整策略而调用。该工具会挂起其他资产运行中的 Worker，并将资源集中到指定资产。",
+		params: map[string]*schema.ParameterInfo{
+			"asset_id": stringParam("需要优先测试的项目资产 id", true),
+			"reason":   stringParam("用户要求优先测试该资产的原话摘要"),
+		},
+		run: func(ctx context.Context, raw string) (string, error) {
+			var request struct {
+				AssetID string `json:"asset_id"`
+				Reason  string `json:"reason"`
+			}
+			if err := decodeToolArgs(raw, &request); err != nil {
+				return "", err
+			}
+			execution, ok := missionExecutionFromContext(ctx)
+			if !ok || !execution.Plan.Coordinated {
+				return "", fmt.Errorf("project_focus_asset 仅适用于主 Agent 协调模式")
+			}
+			_, userID, projectID, err := s.currentProject(ctx)
+			if err != nil {
+				return "", err
+			}
+			assetID, err := s.validateProjectAsset(
+				ctx,
+				projectID,
+				userID,
+				strings.TrimSpace(request.AssetID),
+			)
+			if err != nil {
+				return "", err
+			}
+			reason := strings.TrimSpace(request.Reason)
+			if reason == "" {
+				reason = "用户明确要求优先测试资产"
+			}
+			if err := s.switchCoordinatedAssetFocus(ctx, projectID, assetID, reason); err != nil {
+				return "", err
+			}
+			if err := s.reviveCoordinatedRuntime(ctx); err != nil {
+				return "", fmt.Errorf("启动 Coordinator 失败: %w", err)
+			}
+			return fmt.Sprintf("已切换优先测试资产：%s", assetID), nil
 		},
 	}
 }

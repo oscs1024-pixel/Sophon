@@ -96,7 +96,6 @@ func (s *Service) recordContextShadow(ctx context.Context, input contextShadowIn
 	}
 	toolNames := shadowToolNames(ctx, s.contextAgentTools(ctx))
 	toolSchemaHash := hashContextText(strings.Join(toolNames, "\n"))
-	snapshotConfig := s.configSnapshot()
 
 	sections := append([]contextShadowSection(nil), assembly.Sections...)
 	sections = append(sections,
@@ -150,7 +149,7 @@ func (s *Service) recordContextShadow(ctx context.Context, input contextShadowIn
 		DirectiveID:    directive.ID,
 		Mode:           input.AgentMode,
 		CapabilityMode: directive.CapabilityMode,
-		Model:          snapshotConfig.LLMModel,
+		Model:          s.modelNameForRole("main"),
 		ToolSchemaHash: toolSchemaHash,
 		SummaryVersion: summaryVersion,
 		TotalTokens:    totalTokens,

@@ -133,8 +133,83 @@ func TestAgentOrchestrationPersistenceAndRecoveryQuery(t *testing.T) {
 		t.Fatalf("再次查询恢复编排失败: %v", err)
 	}
 	if len(items) != 1 || items[0].Status != AgentOrchestrationPaused ||
-		items[0].LastError != "用户暂停" || len(items[0].Feedback) != 0 {
+		items[0].LastError != "用户暂停" || len(items[0].Feedback) != 0 ||
+		items[0].PauseKind != AgentOrchestrationPauseManual {
 		t.Fatalf("暂停状态错误: %+v", items)
+	}
+}
+
+func TestRecoverablePausedOrchestrationCanAcquireLease(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "recoverable-pause.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := db.CreateProject(ctx, Project{
+		ID: "project-recoverable-pause", OwnerUserID: "user-1",
+		Name: "可恢复暂停", Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, conversationID := range []string{"conv-service-paused", "conv-manual-paused"} {
+		if err := db.CreateConversation(ctx, Conversation{
+			ID: conversationID, OwnerUserID: "user-1", ProjectID: "project-recoverable-pause",
+			Title: conversationID, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.UpsertAgentOrchestration(ctx, AgentOrchestration{
+			ConversationID: conversationID,
+			ProjectID:      "project-recoverable-pause",
+			OwnerUserID:    "user-1",
+			Status:         AgentOrchestrationRunning,
+			PlanJSON:       `{"mode":"agent","coordinated":true}`,
+			StartedAt:      now,
+			UpdatedAt:      now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if paused, err := db.PauseRunningAgentOrchestrationWithKind(
+		ctx,
+		"conv-service-paused",
+		"服务中断",
+		AgentOrchestrationPauseServiceInterrupted,
+	); err != nil || !paused {
+		t.Fatalf("暂停服务中断编排失败: paused=%v err=%v", paused, err)
+	}
+	if paused, err := db.PauseRunningAgentOrchestration(
+		ctx,
+		"conv-manual-paused",
+		"用户暂停",
+	); err != nil || !paused {
+		t.Fatalf("暂停人工编排失败: paused=%v err=%v", paused, err)
+	}
+	supervision, err := db.ListAgentOrchestrationsForSupervision(ctx, now.Add(time.Second), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(supervision) != 1 ||
+		supervision[0].ConversationID != "conv-service-paused" ||
+		supervision[0].PauseKind != AgentOrchestrationPauseServiceInterrupted {
+		t.Fatalf("监督器应只领取可恢复暂停: %+v", supervision)
+	}
+	record, err := db.GetAgentOrchestration(ctx, "conv-service-paused")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acquired, err := db.AcquireAgentOrchestrationLease(
+		ctx,
+		record.ConversationID,
+		"owner-recover",
+		record.ControlVersion,
+		now,
+		now.Add(time.Minute),
+	)
+	if err != nil || !acquired {
+		t.Fatalf("可恢复暂停应允许获取租约: acquired=%v err=%v", acquired, err)
 	}
 }
 
@@ -397,5 +472,78 @@ func TestAutomaticStateCannotOverwriteStoppedOrchestration(t *testing.T) {
 	}
 	if current.Status != AgentOrchestrationStopped {
 		t.Fatalf("停止状态被覆盖: %+v", current)
+	}
+}
+
+func TestHasRecoverableMissionWorkUsesActiveProjectAndQueuedAssets(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "agent-recoverable-work.db"))
+	if err != nil {
+		t.Fatalf("打开数据库失败: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := db.CreateProject(ctx, Project{
+		ID: "project-recoverable-work", OwnerUserID: "user-1", Name: "可恢复工作",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建项目失败: %v", err)
+	}
+	if err := db.CreateAsset(ctx, Asset{
+		ID: "asset-recoverable-work", ProjectID: "project-recoverable-work",
+		OwnerUserID: "user-1", Name: "queued.example", Kind: "domain",
+		Value: "queued.example", Status: "active", Source: AssetSourceManual,
+		Criticality: "medium", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建资产失败: %v", err)
+	}
+	exists, err := db.HasRecoverableMissionWork(
+		ctx,
+		"project-recoverable-work",
+		"user-1",
+		"conv-recoverable-work",
+	)
+	if err != nil || exists {
+		t.Fatalf("无工作项目不应恢复: exists=%v err=%v", exists, err)
+	}
+	if _, err := db.ExecContext(
+		ctx,
+		`INSERT INTO project_asset_work (
+			project_id, owner_user_id, asset_id, authorization_state, work_state,
+			priority, state_reason, lease_owner, lease_conversation_id, lease_until,
+			last_progress_at, closeout_reason, created_at, updated_at, focus_started_at
+		) VALUES (?, ?, ?, 'authorized', 'queued', 50, '', '', '', 0, 0, '', ?, ?, 0)`,
+		"project-recoverable-work",
+		"user-1",
+		"asset-recoverable-work",
+		now.Unix(),
+		now.Unix(),
+	); err != nil {
+		t.Fatalf("写入 queued 资产失败: %v", err)
+	}
+	exists, err = db.HasRecoverableMissionWork(
+		ctx,
+		"project-recoverable-work",
+		"user-1",
+		"conv-recoverable-work",
+	)
+	if err != nil || !exists {
+		t.Fatalf("存在 queued 资产应允许恢复: exists=%v err=%v", exists, err)
+	}
+	if _, err := db.ExecContext(
+		ctx,
+		`UPDATE projects SET status = 'paused' WHERE id = ?`,
+		"project-recoverable-work",
+	); err != nil {
+		t.Fatalf("暂停项目失败: %v", err)
+	}
+	exists, err = db.HasRecoverableMissionWork(
+		ctx,
+		"project-recoverable-work",
+		"user-1",
+		"conv-recoverable-work",
+	)
+	if err != nil || exists {
+		t.Fatalf("暂停项目不应恢复: exists=%v err=%v", exists, err)
 	}
 }

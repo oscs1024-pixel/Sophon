@@ -190,15 +190,6 @@ func (db *DB) ReconcileProjectIntentStatus(
 		strings.Contains(currentDetail, AssetAccessBlockedReasonPrefix) {
 		return false, nil
 	}
-	if strings.TrimSpace(assetID) != "" {
-		blocked, err := db.ProjectAssetWorkBlocked(ctx, projectID, assetID)
-		if err != nil {
-			return false, err
-		}
-		if blocked {
-			return false, nil
-		}
-	}
 	var total, running, open, paused, done, blocked, exhausted, stopped int
 	err = db.QueryRowContext(
 		ctx,
@@ -217,6 +208,17 @@ func (db *DB) ReconcileProjectIntentStatus(
 	).Scan(&total, &running, &open, &paused, &done, &blocked, &exhausted, &stopped)
 	if err != nil {
 		return false, err
+	}
+	if strings.TrimSpace(assetID) != "" {
+		assetBlocked, err := db.ProjectAssetWorkBlocked(ctx, projectID, assetID)
+		if err != nil {
+			return false, err
+		}
+		// A blocked asset must not drive unfinished work forward, but already
+		// terminal hypotheses still need to converge their intent state.
+		if assetBlocked && (running > 0 || open > 0 || paused > 0) {
+			return false, nil
+		}
 	}
 	if total == 0 {
 		return false, nil

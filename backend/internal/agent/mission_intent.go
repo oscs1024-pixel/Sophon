@@ -1959,6 +1959,13 @@ func (s *Service) mainAgentExecutionContext(ctx context.Context, plan missionPla
 
 func (s *Service) mainAgentInstruction(ctx context.Context) string {
 	instruction := s.systemAgentPrompt(ctx, SystemMainAgentID, SystemMainAgentName)
+	if untrustedPrompt, err := s.systemAgentRuntimePrompt(
+		ctx,
+		SystemMainAgentID,
+		"untrusted_context",
+	); err == nil && strings.TrimSpace(untrustedPrompt) != "" {
+		instruction += "\n\n" + untrustedPrompt
+	}
 	if execution, ok := missionExecutionFromContext(ctx); ok {
 		instruction += s.mainAgentExecutionContext(ctx, execution.Plan)
 	}
@@ -2186,30 +2193,57 @@ func mainCodeAuditCoordinatorToolAllowed(name string) bool {
 }
 
 func coordinatedMainToolAllowed(name string) bool {
-	return !isLocalExecutionToolName(name)
-}
-
-func plannerRoleToolAllowed(name string) bool {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if isTaskMemoryToolName(name) {
 		return true
 	}
-	if name == plannerTodoListToolName || name == plannerTodoUpdateToolName {
-		return true
-	}
 	switch name {
-	case planningDecisionToolName, projectMissionStateToolName, "project_plan_frontier", "read_artifact",
-		readSkillToolName, intelSearchToolName, internetSearchToolName,
+	case projectMissionControlToolName,
+		projectMissionStateToolName,
+		orchestratorControlToolName,
+		"project_add_hint",
+		"project_add_intent",
+		"project_update_intent",
+		"project_add_goal",
+		"project_update_goal",
+		"project_focus_asset",
 		"project_insert_assets",
-		searchProjectHistoryToolName, discoverProjectSourcesToolName,
-		orchestratorControlToolName:
+		"project_record_fact":
+		return true
+	default:
+		return coordinatedProjectReadToolAllowed(name)
+	}
+}
+
+func plannerRoleToolAllowed(name string) bool {
+	name = strings.ToLower(strings.TrimSpace(name))
+	switch name {
+	case plannerAddIntentsToolName,
+		"project_prove_goal",
+		plannerTodoUpdateToolName,
+		projectMissionStateToolName,
+		"project_plan_frontier",
+		"project_asset_card",
+		"project_list_assets",
+		"project_list_facts",
+		"project_list_findings",
+		"project_list_hypotheses",
+		"project_get_finding",
+		"project_get",
+		"project_asset_closeout",
+		"read_artifact",
+		readSkillToolName,
+		"project_insert_assets":
 		return true
 	}
-	return coordinatedProjectReadToolAllowed(name)
+	return false
 }
 
 func workerRoleToolAllowed(name string) bool {
 	name = strings.ToLower(strings.TrimSpace(name))
+	if name == plannerAddIntentsToolName {
+		return false
+	}
 	if isTaskMemoryToolName(name) {
 		return true
 	}
@@ -2351,7 +2385,7 @@ func (s *Service) activeToolsForMission(
 			continue
 		}
 		info, err := item.Info(ctx)
-		if err != nil || info == nil || s.isLocalExecutionTool(info.Name) {
+		if err != nil || info == nil || !coordinatedMainToolAllowed(info.Name) {
 			continue
 		}
 		filtered = append(filtered, item)
@@ -2393,8 +2427,14 @@ func (s *Service) missionToolDecision(
 		if plainName == orchestratorControlToolName {
 			return false, "当前为主 Agent Fast 模式，不提供 Planner/Worker 编排控制"
 		}
-	} else if !isSubagent && runMode == agentModeDeep && s.isLocalExecutionTool(plainName) {
-		return false, "当前为主 Agent 协调模式，禁止本地执行能力；请交给 Planner/Worker"
+	} else if !isSubagent && runMode == agentModeDeep {
+		if !coordinatedMainToolAllowed(plainName) {
+			return false, "当前为主 Agent 协调模式，只允许观察和操舵；探索、测试、MCP 和 Worker 执行必须交给 Planner/Worker"
+		}
+		if plainName == "project_record_fact" &&
+			!coordinatedConstraintFactArgs(args) {
+			return false, "协调模式主 Agent 只能写入 constraint/allow/* 或 constraint/deny/* 测试约束"
+		}
 	}
 	if s.isLocalExecutionTool(plainName) {
 		if blocked, reason := s.localExecutionBlockedByZhizi(ctx); blocked {
@@ -2431,6 +2471,25 @@ func (s *Service) missionToolDecision(
 		)
 	}
 	return true, ""
+}
+
+func coordinatedConstraintFactArgs(args map[string]interface{}) bool {
+	if args == nil {
+		return false
+	}
+	value := func(key string) string {
+		raw, ok := args[key]
+		if !ok || raw == nil {
+			return ""
+		}
+		return strings.ToLower(strings.TrimSpace(fmt.Sprint(raw)))
+	}
+	if value("memory_kind") != "constraint" {
+		return false
+	}
+	key := value("key")
+	return strings.HasPrefix(key, "constraint/allow/") ||
+		strings.HasPrefix(key, "constraint/deny/")
 }
 
 func projectReadResourceMissionDecision(

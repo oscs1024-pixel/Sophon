@@ -139,22 +139,33 @@ func (r *Registry) MigrateFromDB(ctx context.Context) error {
 			continue
 		}
 		kind := KindTaskProfile
-		if strings.HasPrefix(role.ID, "system-") {
+		if normalizeKind(role.Kind) == KindSystemAgent ||
+			strings.HasPrefix(role.ID, "system-") {
 			kind = KindSystemAgent
 		}
 		loadedRole, existsByID := byID[role.ID]
 		if !existsByID {
 			loadedRole, existsByID = byName[strings.ToLower(role.Name)]
 		}
+		if !existsByID && kind == KindSystemAgent {
+			// 系统 Agent 以 roles/system YAML 为唯一来源。已退役或缺失的
+			// system-* 数据库记录不得重新导出，否则旧角色会在测试或重启后复活。
+			continue
+		}
 		if existsByID {
 			if loadedRole.ExplicitID ||
-				loadedRole.Role.Kind == KindSystemAgent ||
-				strings.TrimSpace(loadedRole.Role.ID) == strings.TrimSpace(role.ID) {
+				loadedRole.Role.Kind == KindSystemAgent {
 				continue
 			}
-			role.Kind = loadedRole.Role.Kind
-			applyRoleDefaults(&role, registryFileRole{})
-			if err := r.writeRoleFile(loadedRole.Path, role); err != nil {
+			// 同名旧格式 Task Profile YAML 是方法模板的唯一来源。
+			// 迁移只补充数据库稳定 ID，不允许数据库中的旧身份 Prompt 反向覆盖 YAML。
+			merged := loadedRole.Role
+			merged.ID = role.ID
+			merged.Kind = KindTaskProfile
+			merged.CreatedAt = role.CreatedAt
+			merged.UpdatedAt = time.Now().UTC()
+			merged.Builtin = role.Builtin
+			if err := r.writeRoleFile(loadedRole.Path, merged); err != nil {
 				loadErrors = append(loadErrors, err)
 			} else {
 				migrated++
@@ -173,7 +184,93 @@ func (r *Registry) MigrateFromDB(ctx context.Context) error {
 	if migrated > 0 {
 		log.Printf("agent role migration: 已将 %d 个数据库角色导出到 YAML", migrated)
 	}
+	if err := r.syncTaskProfileYAMLToDB(ctx); err != nil {
+		loadErrors = append(loadErrors, err)
+	}
 	return errors.Join(loadErrors...)
+}
+
+func (r *Registry) syncTaskProfileYAMLToDB(ctx context.Context) error {
+	if r == nil || r.db == nil {
+		return nil
+	}
+	loaded, loadErrors := r.scanFiles()
+	databaseRoles, err := r.db.ListAgentRoles(ctx, false)
+	if err != nil {
+		return errors.Join(append(loadErrors, err)...)
+	}
+	existingByID := make(map[string]database.AgentRole, len(databaseRoles))
+	existingByName := make(map[string]database.AgentRole, len(databaseRoles))
+	for _, role := range databaseRoles {
+		existingByID[role.ID] = role
+		existingByName[strings.ToLower(strings.TrimSpace(role.Name))] = role
+	}
+	now := time.Now().UTC()
+	for _, item := range loaded {
+		if item.Role.Kind != KindTaskProfile || !item.ExplicitID ||
+			strings.TrimSpace(item.Role.ID) == "" || strings.TrimSpace(item.Role.Name) == "" {
+			continue
+		}
+		role := item.Role
+		existing, exists := existingByID[role.ID]
+		if !exists {
+			existing, exists = existingByName[strings.ToLower(strings.TrimSpace(role.Name))]
+			if exists {
+				role.ID = existing.ID
+				role.CreatedAt = existing.CreatedAt
+				role.UpdatedAt = now
+				if err := r.writeRoleFile(item.Path, role); err != nil {
+					loadErrors = append(loadErrors, err)
+					continue
+				}
+			}
+		}
+		if exists {
+			role.CreatedAt = existing.CreatedAt
+			role.Builtin = existing.Builtin
+			role.Mandatory = false
+			role.UpdatedAt = now
+			if sameCachedTaskProfile(existing, role) {
+				continue
+			}
+			if err := r.db.UpdateAgentRole(ctx, role); err != nil {
+				loadErrors = append(loadErrors, err)
+			}
+			continue
+		}
+		role.CreatedAt = now
+		role.UpdatedAt = now
+		role.Builtin = false
+		role.Mandatory = false
+		if err := r.db.CreateAgentRole(ctx, role); err != nil {
+			loadErrors = append(loadErrors, err)
+		}
+	}
+	return errors.Join(loadErrors...)
+}
+
+func sameCachedTaskProfile(left, right database.AgentRole) bool {
+	if left.Name != right.Name ||
+		left.Description != right.Description ||
+		left.Prompt != right.Prompt ||
+		left.Icon != right.Icon ||
+		database.NormalizeAgentRoleDefaultMode(left.DefaultMode) !=
+			database.NormalizeAgentRoleDefaultMode(right.DefaultMode) ||
+		left.Builtin != right.Builtin ||
+		left.Enabled != right.Enabled {
+		return false
+	}
+	normalizeRoleSkills(&left)
+	normalizeRoleSkills(&right)
+	if len(left.Skills) != len(right.Skills) {
+		return false
+	}
+	for index := range left.Skills {
+		if left.Skills[index] != right.Skills[index] {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *Registry) disabledRoleIDs() map[string]bool {

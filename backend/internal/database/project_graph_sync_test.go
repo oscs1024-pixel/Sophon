@@ -87,8 +87,8 @@ func TestSyncProjectGraphCreatesSkeletonAndBackfill(t *testing.T) {
 	if result.CreatedNodes != 7 {
 		t.Fatalf("首次补全应创建 7 个节点（begin1+goal3+fact2+finding1），实际 %d", result.CreatedNodes)
 	}
-	if result.CreatedEdges != 6 {
-		t.Fatalf("首次补全应创建 6 条连线（begin→goal3 + fact2 + finding1），实际 %d", result.CreatedEdges)
+	if result.CreatedEdges != 3 {
+		t.Fatalf("首次补全只应创建 3 条目标连线，实际 %d", result.CreatedEdges)
 	}
 
 	nodes, err := db.ListProjectGraphNodes(ctx, project.ID)
@@ -119,6 +119,11 @@ func TestSyncProjectGraphCreatesSkeletonAndBackfill(t *testing.T) {
 	}
 	if goalLinks != 3 {
 		t.Fatalf("起点应连到 3 个目标，实际 %d", goalLinks)
+	}
+	for _, edge := range edges {
+		if edge.Rel == "yields" || edge.Rel == "proves" {
+			t.Fatalf("无显式来源的事实或漏洞不应推断因果边: %+v", edge)
+		}
 	}
 
 	second, err := db.SyncProjectGraph(ctx, project)
@@ -268,7 +273,7 @@ func TestSyncProjectGraphPreservesExplicitIntentFactYield(t *testing.T) {
 	}
 }
 
-func TestSyncProjectGraphDoesNotAddRepeatedFindingProvesEdges(t *testing.T) {
+func TestSyncProjectGraphDoesNotInferFindingLineageFromLatestIntent(t *testing.T) {
 	db := openGraphSyncTestDB(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -285,11 +290,10 @@ func TestSyncProjectGraphDoesNotAddRepeatedFindingProvesEdges(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建漏洞失败: %v", err)
 	}
-	first, err := db.UpsertProjectGraphNode(ctx, GraphNode{
+	if _, err := db.UpsertProjectGraphNode(ctx, GraphNode{
 		ID: "intent-first", ProjectID: project.ID, Kind: "intent", Title: "第一个意图",
 		Status: "open", CreatedAt: now, UpdatedAt: now,
-	})
-	if err != nil {
+	}); err != nil {
 		t.Fatalf("创建首个意图失败: %v", err)
 	}
 	if _, err := db.SyncProjectGraph(ctx, project); err != nil {
@@ -322,16 +326,39 @@ func TestSyncProjectGraphDoesNotAddRepeatedFindingProvesEdges(t *testing.T) {
 	if findingNodeID == "" {
 		t.Fatal("未找到 finding 节点")
 	}
-	proves := make([]GraphEdge, 0)
 	for _, edge := range edges {
 		if edge.Rel == "proves" && edge.DstID == findingNodeID {
-			proves = append(proves, edge)
+			t.Fatalf("没有显式 intent_id 的漏洞不应挂到最近意图: %+v", edge)
 		}
 	}
-	if len(proves) != 1 {
-		t.Fatalf("finding 应只保留一条 proves 边，实际 %+v", proves)
+}
+
+func TestProjectFactsForGraphKeepsAllHighValueFactsBeforeOrdinaryFacts(t *testing.T) {
+	now := time.Now().UTC()
+	facts := []ProjectFact{
+		{ID: "high-1", AssetID: "asset-1", Key: "chain/one", Pinned: true, Priority: 60, UpdatedAt: now},
+		{ID: "high-2", AssetID: "asset-1", Key: "exploit/two", Priority: 70, UpdatedAt: now},
+		{ID: "high-3", AssetID: "asset-1", Key: "poc/three", Priority: 80, UpdatedAt: now},
+		{ID: "high-4", AssetID: "asset-1", Key: "finding/four", Priority: 90, UpdatedAt: now},
+		{ID: "ordinary-1", AssetID: "asset-1", Key: "note/one", Priority: 100, UpdatedAt: now},
+		{ID: "ordinary-2", AssetID: "asset-1", Key: "note/two", Priority: 90, UpdatedAt: now},
+		{ID: "ordinary-3", AssetID: "asset-1", Key: "note/three", Priority: 80, UpdatedAt: now},
+		{ID: "ordinary-4", AssetID: "asset-1", Key: "note/four", Priority: 70, UpdatedAt: now},
 	}
-	if proves[0].SrcID != first.ID {
-		t.Fatalf("已有 proves 边不应被新意图替换，期望 %s，实际 %+v", first.ID, proves[0])
+	selected := projectFactsForGraph(facts)
+	keys := make(map[string]bool, len(selected))
+	for _, fact := range selected {
+		keys[fact.Key] = true
+	}
+	for _, key := range []string{"chain/one", "exploit/two", "poc/three", "finding/four"} {
+		if !keys[key] {
+			t.Fatalf("高价值事实 %s 不应因单资产普通事实上限被丢弃: %+v", key, selected)
+		}
+	}
+	if len(selected) != 7 {
+		t.Fatalf("应保留 4 条高价值事实和 3 条普通事实，实际 %d: %+v", len(selected), selected)
+	}
+	if keys["ordinary-4"] {
+		t.Fatalf("普通事实应受单资产上限约束: %+v", selected)
 	}
 }

@@ -46,14 +46,15 @@ elif [ -f "${APP_ROOT}/deploy/container/set-tool-caps.sh" ]; then
     sh "${APP_ROOT}/deploy/container/set-tool-caps.sh" || true
 fi
 
+touch /tmp/sophon/backend.log 2>/dev/null || true
+chmod 600 /tmp/sophon/backend.log 2>/dev/null || true
 SOPHON_HOST=127.0.0.1 \
 SOPHON_PORT=18080 \
+GOMEMLIMIT="${SOPHON_GOMEMLIMIT:-5GiB}" \
 SOPHON_DATA_DIR="${APP_ROOT}/data" \
 SOPHON_CONFIG="${SOPHON_CONFIG:-${APP_ROOT}/config.yml}" \
 SOPHON_VERSION="${SOPHON_VERSION:-}" \
 SOPHON_MCP_COMMAND="${SOPHON_MCP_COMMAND:-${APP_ROOT}/backend/sophon-mcp-tools}" \
-touch /tmp/sophon/backend.log 2>/dev/null || true
-chmod 600 /tmp/sophon/backend.log 2>/dev/null || true
 nohup "${BACKEND_BIN}" >/tmp/sophon/backend.log 2>&1 &
 echo "$!" >"${BACKEND_PID_FILE}"
 

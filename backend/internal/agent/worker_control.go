@@ -25,6 +25,9 @@ type workerControl struct {
 
 	stopReason  string
 	stopMessage string
+
+	pauseReason  string
+	pauseMessage string
 }
 
 var errWorkerStopped = fmt.Errorf("Worker 已被停止")
@@ -84,7 +87,7 @@ func (c *workerControl) stop(details ...string) {
 	}
 }
 
-func (c *workerControl) pauseForPreemption() {
+func (c *workerControl) pauseForPreemption(reason, message string) {
 	if c == nil {
 		return
 	}
@@ -94,6 +97,8 @@ func (c *workerControl) pauseForPreemption() {
 		return
 	}
 	c.paused = true
+	c.pauseReason = strings.TrimSpace(reason)
+	c.pauseMessage = strings.TrimSpace(message)
 	cancel := c.cancel
 	cancelCause := c.cancelCause
 	c.mu.Unlock()
@@ -133,6 +138,15 @@ func (c *workerControl) stopDetails() (string, string) {
 	return c.stopReason, c.stopMessage
 }
 
+func (c *workerControl) pauseDetails() (string, string) {
+	if c == nil {
+		return "", ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pauseReason, c.pauseMessage
+}
+
 func (c *workerControl) snapshot() map[string]interface{} {
 	if c == nil {
 		return nil
@@ -145,6 +159,8 @@ func (c *workerControl) snapshot() map[string]interface{} {
 		"pendingSteer": len(c.steer),
 		"stopReason":   c.stopReason,
 		"stopMessage":  c.stopMessage,
+		"pauseReason":  c.pauseReason,
+		"pauseMessage": c.pauseMessage,
 	}
 }
 
@@ -183,7 +199,7 @@ func (s *Service) StopAssetWorkers(projectID, assetID, reason string) int {
 	return len(controls)
 }
 
-func (s *Service) PauseAssetWorkers(projectID, assetID string) int {
+func (s *Service) PauseAssetWorkers(projectID, assetID, reason string) int {
 	if s == nil || strings.TrimSpace(assetID) == "" {
 		return 0
 	}
@@ -203,7 +219,50 @@ func (s *Service) PauseAssetWorkers(projectID, assetID string) int {
 	}
 	s.workerControlMu.Unlock()
 	for _, control := range controls {
-		control.pauseForPreemption()
+		control.pauseForPreemption("asset_focus_switch", reason)
+	}
+	return len(controls)
+}
+
+func (s *Service) PauseProjectWorkers(projectID, reason string) int {
+	if s == nil || strings.TrimSpace(projectID) == "" {
+		return 0
+	}
+	s.workerControlMu.Lock()
+	controls := make([]*workerControl, 0)
+	for _, control := range s.workerControls {
+		if control == nil {
+			continue
+		}
+		control.mu.Lock()
+		matches := control.projectID == strings.TrimSpace(projectID)
+		control.mu.Unlock()
+		if matches {
+			controls = append(controls, control)
+		}
+	}
+	s.workerControlMu.Unlock()
+	for _, control := range controls {
+		control.pauseForPreemption("project_paused", reason)
+	}
+	return len(controls)
+}
+
+func (s *Service) PauseConversationWorkers(conversationID, reason string) int {
+	if s == nil || strings.TrimSpace(conversationID) == "" {
+		return 0
+	}
+	prefix := workerControlKey(conversationID, "")
+	s.workerControlMu.Lock()
+	controls := make([]*workerControl, 0)
+	for key, control := range s.workerControls {
+		if control != nil && strings.HasPrefix(key, prefix) {
+			controls = append(controls, control)
+		}
+	}
+	s.workerControlMu.Unlock()
+	for _, control := range controls {
+		control.pauseForPreemption("orchestration_paused", reason)
 	}
 	return len(controls)
 }

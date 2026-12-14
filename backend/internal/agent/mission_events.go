@@ -52,17 +52,23 @@ func (s *Service) recordMissionEvent(
 	}
 	conversationID := strings.TrimSpace(execctx.ConversationID(ctx))
 	queueForPlanner := false
-	if execution, ok := missionExecutionFromContext(ctx); ok && execution.Plan.Coordinated {
-		queueForPlanner = true
-	}
-	if conversationID != "" {
-		if handle := s.orchestrationFor(conversationID); handle != nil {
-			status, _ := handle.snapshot()["status"].(string)
-			if status == database.AgentOrchestrationRunning ||
-				status == database.AgentOrchestrationWaitingModel {
-				queueForPlanner = true
+	plannerOwnedAudit := isPlannerSubagentContext(ctx) &&
+		!plannerMissionEventRequiresFollowUp(kind)
+	if !plannerOwnedAudit {
+		if execution, ok := missionExecutionFromContext(ctx); ok && execution.Plan.Coordinated {
+			queueForPlanner = true
+		}
+		if conversationID != "" {
+			if handle := s.orchestrationFor(conversationID); handle != nil {
+				status, _ := handle.snapshot()["status"].(string)
+				if status == database.AgentOrchestrationRunning ||
+					status == database.AgentOrchestrationWaitingModel {
+					queueForPlanner = true
+				}
 			}
-			if queueForPlanner && event != nil {
+		}
+		if queueForPlanner && event != nil {
+			if handle := s.orchestrationFor(conversationID); handle != nil {
 				handle.signalPlanner()
 			}
 		}
@@ -74,6 +80,10 @@ func (s *Service) recordMissionEvent(
 		event.ProcessedAt = time.Now().UTC()
 	}
 	return event, nil
+}
+
+func plannerMissionEventRequiresFollowUp(kind string) bool {
+	return strings.EqualFold(strings.TrimSpace(kind), "goal.proved")
 }
 
 func (s *Service) pendingPlannerMissionEvents(
@@ -89,6 +99,37 @@ func (s *Service) pendingPlannerMissionEvents(
 		return nil, err
 	}
 	return s.db.ListPendingMissionEvents(ctx, mission.ID, missionEventPromptLimit)
+}
+
+func missionEventsAffectAsset(items []database.MissionEvent, assetID string) bool {
+	assetID = strings.TrimSpace(assetID)
+	if assetID == "" {
+		return false
+	}
+	for _, item := range items {
+		for _, key := range []string{"assetId", "asset_id"} {
+			value, ok := item.Payload[key].(string)
+			if ok && strings.TrimSpace(value) == assetID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Service) countPendingPlannerEvents(
+	ctx context.Context,
+	projectID string,
+	userID string,
+) (int, error) {
+	if s == nil || s.db == nil {
+		return 0, nil
+	}
+	mission, err := s.db.GetMissionForProject(ctx, projectID, userID)
+	if err != nil || mission == nil {
+		return 0, err
+	}
+	return s.db.CountPendingMissionEvents(ctx, mission.ID)
 }
 
 func renderMissionEvents(items []database.MissionEvent) string {
@@ -121,9 +162,16 @@ func (s *Service) acknowledgeMissionEvents(
 	ctx context.Context,
 	missionID string,
 	throughSequence int64,
+	triggerIDs ...string,
 ) error {
 	if s == nil || s.db == nil || throughSequence <= 0 {
 		return nil
 	}
-	return s.db.MarkMissionEventsProcessed(ctx, missionID, throughSequence)
+	if err := s.db.MarkMissionEventsProcessed(ctx, missionID, throughSequence); err != nil {
+		return err
+	}
+	if len(triggerIDs) == 0 {
+		return nil
+	}
+	return s.db.CompleteAgentTriggers(ctx, triggerIDs)
 }

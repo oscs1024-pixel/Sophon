@@ -60,9 +60,26 @@ func (s *Service) StartAssetScreenshotWorker(ctx context.Context) {
 		s.screenshotWG.Add(1)
 		go func() {
 			defer s.screenshotWG.Done()
+			if repaired, err := s.db.RepairAssetScreenshotDuplicateCycles(ctx); err != nil {
+				if ctx.Err() == nil {
+					log.Printf("asset screenshot duplicate repair failed: %v", err)
+				}
+			} else if repaired > 0 {
+				log.Printf("asset screenshot duplicate repair: groups=%d", repaired)
+			}
 			s.runAssetScreenshotWorker(ctx)
 		}()
 	})
+}
+
+func (s *Service) signalAssetScreenshot() {
+	if s == nil || s.assetScreenshotWake == nil {
+		return
+	}
+	select {
+	case s.assetScreenshotWake <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Service) WaitForAssetScreenshotWorker(ctx context.Context) error {
@@ -94,6 +111,8 @@ func (s *Service) runAssetScreenshotWorker(ctx context.Context) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-s.assetScreenshotWake:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}

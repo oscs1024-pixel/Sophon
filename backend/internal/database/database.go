@@ -577,6 +577,7 @@ func (db *DB) migrate(ctx context.Context) error {
 			feedback_json TEXT NOT NULL DEFAULT '[]',
 			last_error TEXT NOT NULL DEFAULT '',
 			error_kind TEXT NOT NULL DEFAULT '',
+			pause_kind TEXT NOT NULL DEFAULT '',
 			control_version INTEGER NOT NULL DEFAULT 0,
 			lease_owner TEXT NOT NULL DEFAULT '',
 			lease_until INTEGER NOT NULL DEFAULT 0,
@@ -1059,6 +1060,7 @@ func (db *DB) migrate(ctx context.Context) error {
 			final_url TEXT NOT NULL DEFAULT '',
 			scheme TEXT NOT NULL DEFAULT '',
 			host TEXT NOT NULL DEFAULT '',
+			ip TEXT NOT NULL DEFAULT '',
 			port INTEGER NOT NULL DEFAULT 0,
 			status_code INTEGER NOT NULL DEFAULT 0,
 			title TEXT NOT NULL DEFAULT '',
@@ -1494,6 +1496,42 @@ func (db *DB) migrate(ctx context.Context) error {
 				PRIMARY KEY(project_id, dedupe_key),
 				FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
 			)`,
+		`CREATE TABLE IF NOT EXISTS intent_guard_jobs (
+				id TEXT PRIMARY KEY,
+				project_id TEXT NOT NULL,
+				asset_id TEXT NOT NULL DEFAULT '',
+				source_kind TEXT NOT NULL DEFAULT '',
+				source_run_id TEXT NOT NULL DEFAULT '',
+				operation TEXT NOT NULL DEFAULT 'create',
+				proposal_key TEXT NOT NULL,
+				proposal_json TEXT NOT NULL,
+				status TEXT NOT NULL DEFAULT 'queued',
+				lease_owner TEXT NOT NULL DEFAULT '',
+				lease_until INTEGER NOT NULL DEFAULT 0,
+				attempts INTEGER NOT NULL DEFAULT 0,
+				next_attempt_at INTEGER NOT NULL DEFAULT 0,
+				duplicate_intent_id TEXT NOT NULL DEFAULT '',
+				decision_json TEXT NOT NULL DEFAULT '{}',
+				reason TEXT NOT NULL DEFAULT '',
+				result_intent_id TEXT NOT NULL DEFAULT '',
+				created_at INTEGER NOT NULL,
+				updated_at INTEGER NOT NULL,
+				FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+			)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_intent_guard_jobs_active
+			 ON intent_guard_jobs(project_id, proposal_key)
+			 WHERE status IN ('queued', 'checking')`,
+		`CREATE INDEX IF NOT EXISTS idx_intent_guard_jobs_queue
+			 ON intent_guard_jobs(status, lease_until, created_at)`,
+		`CREATE TABLE IF NOT EXISTS intent_guard_leases (
+				project_id TEXT PRIMARY KEY,
+				lease_owner TEXT NOT NULL DEFAULT '',
+				lease_until INTEGER NOT NULL DEFAULT 0,
+				updated_at INTEGER NOT NULL,
+				FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE
+			)`,
+		`CREATE INDEX IF NOT EXISTS idx_intent_guard_leases_expiry
+			 ON intent_guard_leases(lease_until)`,
 		`CREATE TRIGGER IF NOT EXISTS trg_project_facts_planning_version_insert
 		 AFTER INSERT ON project_facts
 		 BEGIN
@@ -1660,6 +1698,11 @@ func (db *DB) migrate(ctx context.Context) error {
 			name: "error_kind",
 			sql: `ALTER TABLE agent_orchestrations
 				ADD COLUMN error_kind TEXT NOT NULL DEFAULT ''`,
+		},
+		{
+			name: "pause_kind",
+			sql: `ALTER TABLE agent_orchestrations
+				ADD COLUMN pause_kind TEXT NOT NULL DEFAULT ''`,
 		},
 		{
 			name: "control_version",
@@ -2257,6 +2300,7 @@ func (db *DB) migrate(ctx context.Context) error {
 		return err
 	}
 	assetHTTPProfileColumns := map[string]string{
+		"ip":                     "ALTER TABLE asset_http_profiles ADD COLUMN ip TEXT NOT NULL DEFAULT ''",
 		"evidence_refs":          "ALTER TABLE asset_http_profiles ADD COLUMN evidence_refs TEXT NOT NULL DEFAULT '[]'",
 		"screenshot_state":       "ALTER TABLE asset_http_profiles ADD COLUMN screenshot_state TEXT NOT NULL DEFAULT 'pending'",
 		"screenshot_file":        "ALTER TABLE asset_http_profiles ADD COLUMN screenshot_file TEXT NOT NULL DEFAULT ''",

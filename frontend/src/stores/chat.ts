@@ -14,6 +14,7 @@ import { translate } from '../i18n'
 const MESSAGE_WINDOW_SIZE = 50
 const MESSAGE_PAGE_SIZE = 50
 const LIVE_STEP_WINDOW_SIZE = 120
+const AGENT_LIVE_ACTIVITY_WINDOW_SIZE = 1000
 // The API caps each response at 512 KiB, so keep the default page below that limit.
 const PROCESS_DETAIL_PAGE_SIZE = 100
 const MESSAGE_CACHE_CONVERSATION_LIMIT = 30
@@ -429,6 +430,7 @@ export const useChatStore = defineStore('chat', {
     } as ZhiziAvailability,
     zhiziLeaseNodeName: '',
     currentConversationId: '',
+    currentConversationParentId: '',
     streamConversationId: '',
     taskId: '',
     messagesHasMore: false,
@@ -674,14 +676,11 @@ export const useChatStore = defineStore('chat', {
       }
     },
     async selectConversation(conversationId: string) {
+      const previousConversationId = this.currentConversationId
       const sameActiveStream =
-        conversationId === this.currentConversationId &&
+        conversationId === previousConversationId &&
         this.streaming &&
         this.streamConversationId === conversationId
-      if (conversationId !== this.currentConversationId) {
-        this.detachActiveStream()
-      }
-      this.cacheMessages()
       let conversation = this.conversations.find((item) => item.id === conversationId)
       if (!conversation) {
         try {
@@ -700,7 +699,12 @@ export const useChatStore = defineStore('chat', {
           return
         }
       }
+      this.cacheMessages(previousConversationId)
+      if (conversationId !== previousConversationId) {
+        this.detachActiveStream()
+      }
       this.currentConversationId = conversationId
+      this.currentConversationParentId = conversation?.parentConversationId ?? ''
       this.error = ''
       this.selectedRoleId = conversation?.agentRoleId ?? ''
       this.selectedProjectId = conversation?.projectId ?? ''
@@ -729,6 +733,8 @@ export const useChatStore = defineStore('chat', {
       this.messagesHasNewer = false
       this.messagesNextNewerCursor = ''
       this.messagesNeedsLatestRefresh = false
+      this.loadingOlderMessages = false
+      this.loadingNewerMessages = false
       await this.loadLatestMessages()
       await this.loadAgentSessions()
       this.startAgentEventStream(conversationId)
@@ -1256,17 +1262,26 @@ export const useChatStore = defineStore('chat', {
             left.createdAt.localeCompare(right.createdAt) ||
             left.id.localeCompare(right.id),
         )
-        this.agentSessionActivities[sessionId] = merged
+        const windowed =
+          merged.length > AGENT_LIVE_ACTIVITY_WINDOW_SIZE
+            ? merged.slice(-AGENT_LIVE_ACTIVITY_WINDOW_SIZE)
+            : merged
+        this.agentSessionActivities[sessionId] = windowed
         const meta = this.agentSessionMeta[sessionId] ?? {
           loaded: true,
           loading: false,
           hasMore: true,
           nextBefore: 0,
-          total: merged.length,
+          total: windowed.length,
         }
         this.agentSessionMeta[sessionId] = {
           ...meta,
           loaded: true,
+          hasMore: meta.hasMore || windowed.length < merged.length,
+          nextBefore:
+            windowed.length < merged.length
+              ? Number(windowed[0]?.sequence || meta.nextBefore)
+              : meta.nextBefore,
           total: Math.max(meta.total, merged.length),
         }
       }
@@ -1415,32 +1430,40 @@ export const useChatStore = defineStore('chat', {
       )
     },
     async loadAttachments() {
-      if (!this.currentConversationId) {
+      const conversationId = this.currentConversationId
+      if (!conversationId) {
         this.attachments = []
         return
       }
       try {
         const response = await apiGet<{ items: Attachment[] }>(
-          `/conversations/${this.currentConversationId}/attachments`,
+          `/conversations/${conversationId}/attachments`,
         )
-        this.attachments = response.items
+        if (this.currentConversationId === conversationId) {
+          this.attachments = response.items
+        }
       } catch {
-        this.attachments = []
+        if (this.currentConversationId === conversationId) {
+          this.attachments = []
+        }
       }
     },
     async uploadAttachment(file: File) {
-      if (!this.currentConversationId) {
+      const conversationId = this.currentConversationId
+      if (!conversationId) {
         return
       }
       this.uploading = true
       this.error = ''
       try {
         const item = await apiUpload<Attachment>(
-          `/conversations/${this.currentConversationId}/attachments`,
+          `/conversations/${conversationId}/attachments`,
           file,
         )
-        this.pendingAttachments.push(item)
-        this.attachments.push(item)
+        if (this.currentConversationId === conversationId) {
+          this.pendingAttachments.push(item)
+          this.attachments.push(item)
+        }
       } catch (error) {
         this.error = error instanceof Error ? error.message : '附件上传失败'
       } finally {
@@ -1673,6 +1696,7 @@ export const useChatStore = defineStore('chat', {
         })
         this.conversations.unshift(conversation)
         await this.selectConversation(conversation.id)
+        await this.ensureAgentLaneConversations(targetProjectID)
       } catch (error) {
         this.error = error instanceof Error ? error.message : '创建对话失败'
       } finally {
@@ -1850,6 +1874,36 @@ export const useChatStore = defineStore('chat', {
         this.liveSteps.splice(0, this.liveSteps.length - LIVE_STEP_WINDOW_SIZE)
       }
     },
+    applyStreamFinalMessage(messageId: string, conversationId: string, content: string) {
+      const text = String(content || '')
+      if (!text.trim() || !conversationId) {
+        return false
+      }
+      let target = messageId
+        ? this.messages.find(
+            (item) => item.id === messageId && item.role === 'assistant',
+          )
+        : undefined
+      if (!target) {
+        target = [...this.messages]
+          .reverse()
+          .find((item) => item.role === 'assistant' && !item.content.trim())
+      }
+      if (target) {
+        target.content = text
+      } else {
+        this.messages.push({
+          id: messageId || `stream-final-${conversationId}`,
+          conversationId,
+          role: 'assistant',
+          content: text,
+          processDetailCount: 0,
+          createdAt: new Date().toISOString(),
+        })
+      }
+      this.cacheMessages(conversationId)
+      return true
+    },
     detachActiveStream() {
       const controller = activeStreamController
       activeStreamController = null
@@ -1885,6 +1939,8 @@ export const useChatStore = defineStore('chat', {
       this.liveSteps = []
       this.reasoningText = ''
       this.liveReasoningByAgent = {}
+      let streamAssistantMessageID = ''
+      let finalResponseText = ''
       const viewingStream = () => this.currentConversationId === streamConversationID
       try {
         for await (const event of apiStream(path, body, controller.signal)) {
@@ -1898,6 +1954,7 @@ export const useChatStore = defineStore('chat', {
           this.applyLiveAgentSession(event.type, data)
           if (event.type === 'conversation') {
             this.taskId = String(data.taskId || '')
+            streamAssistantMessageID = String(data.messageId || '')
           } else if (event.type === 'response_delta') {
             const agentKind = String(data.agentKind || 'mainagent')
             if (agentKind === 'mainagent' && viewingStream()) {
@@ -2062,12 +2119,23 @@ export const useChatStore = defineStore('chat', {
           } else if (event.type === 'response') {
             if (viewingStream()) {
               this.responseText = event.message
+              finalResponseText = event.message
             }
           } else if (event.type === 'error') {
             if (viewingStream()) {
               this.error = event.message
             }
           } else if (event.type === 'done') {
+            if (!finalResponseText.trim()) {
+              finalResponseText = this.responseText
+            }
+            if (this.currentConversationId === streamConversationID) {
+              this.applyStreamFinalMessage(
+                streamAssistantMessageID,
+                streamConversationID,
+                finalResponseText,
+              )
+            }
             this.streaming = false
             this.taskId = ''
             if (this.streamConversationId === streamConversationID) {
@@ -2116,12 +2184,13 @@ export const useChatStore = defineStore('chat', {
         }
         if (!controller.signal.aborted && this.currentConversationId === streamConversationID) {
           try {
-            const messages = await this.loadLatestMessages()
-            // 取消时后端可能仍在落盘：只有助手消息已有内容才清空流式缓冲。
-            const lastAssistant = [...messages]
-              .reverse()
-              .find((item) => item.role === 'assistant')
-            if (lastAssistant?.content.trim()) {
+            await this.loadLatestMessages()
+            const applied = this.applyStreamFinalMessage(
+              streamAssistantMessageID,
+              streamConversationID,
+              finalResponseText,
+            )
+            if (applied) {
               this.responseText = ''
             }
           } catch {
@@ -2221,22 +2290,42 @@ export const useChatStore = defineStore('chat', {
       })
       this.pendingHITL = this.pendingHITL.filter((item) => item.id !== requestId)
     },
+    clearCurrentConversationState() {
+      this.detachActiveStream()
+      this.stopAgentEventStream()
+      this.currentConversationId = ''
+      this.currentConversationParentId = ''
+      this.messages = []
+      this.processDetails = []
+      this.processDetailMeta = {}
+      this.agentSessions = []
+      this.agentSessionActivities = {}
+      this.agentSessionMeta = {}
+      this.currentResumableRun = null
+      this.hitlEnabled = false
+      this.hitlOverridden = false
+      this.messagesHasMore = false
+      this.messagesNextCursor = ''
+      this.messagesHasNewer = false
+      this.messagesNextNewerCursor = ''
+      this.messagesNeedsLatestRefresh = false
+      this.loadingOlderMessages = false
+      this.loadingNewerMessages = false
+      this.attachments = []
+      this.pendingAttachments = []
+      this.taskId = ''
+    },
     async deleteConversation(conversationId: string) {
+      const deleted = new Set<string>([conversationId])
+      for (const child of this.conversationChildren[conversationId] ?? []) {
+        deleted.add(child.id)
+      }
+      const currentDeleted =
+        deleted.has(this.currentConversationId) ||
+        deleted.has(this.currentConversationParentId)
       await apiDelete(`/conversations/${conversationId}`)
-      if (this.currentConversationId === conversationId) {
-        this.currentConversationId = ''
-        this.messages = []
-        this.processDetails = []
-        this.hitlEnabled = false
-        this.hitlOverridden = false
-        this.messagesHasMore = false
-        this.messagesNextCursor = ''
-        this.messagesHasNewer = false
-        this.messagesNextNewerCursor = ''
-        this.messagesNeedsLatestRefresh = false
-        this.attachments = []
-        this.pendingAttachments = []
-        this.responseText = ''
+      if (currentDeleted) {
+        this.clearCurrentConversationState()
       }
       delete this.messagesByConversation[conversationId]
       for (const [parentID, children] of Object.entries(this.conversationChildren)) {
@@ -2250,28 +2339,24 @@ export const useChatStore = defineStore('chat', {
       if (!ids.length) {
         return { deleted: 0 }
       }
+      const deleted = new Set(ids)
+      for (const id of ids) {
+        for (const child of this.conversationChildren[id] ?? []) {
+          deleted.add(child.id)
+        }
+      }
+      const currentDeleted =
+        deleted.has(this.currentConversationId) ||
+        deleted.has(this.currentConversationParentId)
       const result = await apiPost<{ deleted: number }>('/conversations/batch-delete', {
         ids,
       })
-      if (ids.includes(this.currentConversationId)) {
-        this.currentConversationId = ''
-        this.messages = []
-        this.processDetails = []
-        this.hitlEnabled = false
-        this.hitlOverridden = false
-        this.messagesHasMore = false
-        this.messagesNextCursor = ''
-        this.messagesHasNewer = false
-        this.messagesNextNewerCursor = ''
-        this.messagesNeedsLatestRefresh = false
-        this.attachments = []
-        this.pendingAttachments = []
-        this.responseText = ''
+      if (currentDeleted) {
+        this.clearCurrentConversationState()
       }
       for (const conversationId of ids) {
         delete this.messagesByConversation[conversationId]
       }
-      const deleted = new Set(ids)
       for (const [parentID, children] of Object.entries(this.conversationChildren)) {
         this.conversationChildren[parentID] = children.filter(
           (item) => !deleted.has(item.id),

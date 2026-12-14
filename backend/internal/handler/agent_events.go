@@ -34,12 +34,25 @@ func (h *ChatHandler) StreamAgentEvents(c *gin.Context) {
 	c.Header("X-Accel-Buffering", "no")
 	c.Status(http.StatusOK)
 
+	cursor := after
+	if cursor == 0 {
+		latest, latestErr := h.db.LatestAgentSessionDetailSequence(
+			c.Request.Context(),
+			conversation.ID,
+		)
+		if latestErr != nil {
+			return
+		}
+		cursor = latest
+	}
 	if sessions, err := h.db.ListAgentSessions(c.Request.Context(), conversation.ID); err == nil {
-		writeAgentEvent(c.Writer, "snapshot", gin.H{
+		if !writeAgentEvent(c.Writer, "snapshot", gin.H{
 			"conversationId": conversation.ID,
-			"cursor":         after,
+			"cursor":         cursor,
 			"sessions":       sessions,
-		})
+		}) {
+			return
+		}
 		flusher.Flush()
 	}
 
@@ -47,7 +60,6 @@ func (h *ChatHandler) StreamAgentEvents(c *gin.Context) {
 	heartbeat := time.NewTicker(10 * time.Second)
 	defer poll.Stop()
 	defer heartbeat.Stop()
-	cursor := after
 	for {
 		select {
 		case <-c.Request.Context().Done():

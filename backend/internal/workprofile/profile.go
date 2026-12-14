@@ -31,6 +31,14 @@ type Budget struct {
 	WorkerToolCalls  int `yaml:"worker_tool_calls" json:"workerToolCalls"`
 }
 
+type BudgetOverride struct {
+	Minutes          *int
+	Hypotheses       *int
+	ActiveHypotheses *int
+	WorkerMinutes    *int
+	WorkerToolCalls  *int
+}
+
 type Definition struct {
 	ID                 string   `yaml:"id" json:"id"`
 	Version            int      `yaml:"version" json:"version"`
@@ -62,6 +70,13 @@ type Registry struct {
 }
 
 func Load(enabled bool) (*Registry, error) {
+	return LoadWithBudgetOverrides(enabled, nil)
+}
+
+func LoadWithBudgetOverrides(
+	enabled bool,
+	overrides map[string]BudgetOverride,
+) (*Registry, error) {
 	var parsed catalog
 	if err := yaml.Unmarshal(catalogYAML, &parsed); err != nil {
 		return nil, fmt.Errorf("解析 Work Profile Registry 失败: %w", err)
@@ -102,7 +117,64 @@ func Load(enabled bool) (*Registry, error) {
 			return nil, fmt.Errorf("Work Profile Registry 缺少 %s", required)
 		}
 	}
+	for id, override := range overrides {
+		id = normalizeID(id)
+		definition, ok := registry.definitions[id]
+		if !ok || !IsConfigurableProfile(id) {
+			return nil, fmt.Errorf("不可配置的 Work Profile: %s", id)
+		}
+		if err := applyBudgetOverride(&definition.Budget, override); err != nil {
+			return nil, fmt.Errorf("Work Profile %s 预算不合法: %w", id, err)
+		}
+		registry.definitions[id] = definition
+	}
 	return registry, nil
+}
+
+func IsConfigurableProfile(id string) bool {
+	switch normalizeID(id) {
+	case WebPentest, SourceAudit, BinaryStatic, BinaryDynamic, ProjectCorrelation:
+		return true
+	default:
+		return false
+	}
+}
+
+func ConfigurableProfileIDs() []string {
+	return []string{
+		WebPentest,
+		SourceAudit,
+		BinaryStatic,
+		BinaryDynamic,
+		ProjectCorrelation,
+	}
+}
+
+func applyBudgetOverride(budget *Budget, override BudgetOverride) error {
+	if budget == nil {
+		return nil
+	}
+	values := []struct {
+		name  string
+		value *int
+		set   *int
+	}{
+		{name: "minutes", value: override.Minutes, set: &budget.Minutes},
+		{name: "hypotheses", value: override.Hypotheses, set: &budget.Hypotheses},
+		{name: "active_hypotheses", value: override.ActiveHypotheses, set: &budget.ActiveHypotheses},
+		{name: "worker_minutes", value: override.WorkerMinutes, set: &budget.WorkerMinutes},
+		{name: "worker_tool_calls", value: override.WorkerToolCalls, set: &budget.WorkerToolCalls},
+	}
+	for _, item := range values {
+		if item.value == nil {
+			continue
+		}
+		if *item.value < 0 || *item.value > 100000000 {
+			return fmt.Errorf("%s 必须在 0-100000000 之间", item.name)
+		}
+		*item.set = *item.value
+	}
+	return nil
 }
 
 func LegacyFallback() *Registry {

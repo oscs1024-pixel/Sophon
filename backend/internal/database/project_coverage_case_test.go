@@ -273,6 +273,7 @@ func TestUserStopClosesBlockedSuspiciousAndExhaustedTests(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建资产失败: %v", err)
 	}
+	markProjectAssetsHTTPReady(t, db, "project-user-stop", "user-1")
 	for index, status := range []string{"paused", "blocked", "suspicious", "exhausted"} {
 		if _, err := db.UpsertProjectTestResult(ctx, ProjectTestResult{
 			ProjectID: "project-user-stop", AssetID: "asset-user-stop",
@@ -332,6 +333,7 @@ func TestAssetAccessBlockedTestsAreNotCoverageDebt(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建资产失败: %v", err)
 	}
+	markProjectAssetsHTTPReady(t, db, "project-asset-blocked", "user-1")
 	for _, status := range []string{"untested", "paused", "exhausted"} {
 		if _, err := db.UpsertProjectTestResult(ctx, ProjectTestResult{
 			ProjectID: "project-asset-blocked", AssetID: "asset-blocked",

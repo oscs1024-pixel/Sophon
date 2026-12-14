@@ -38,6 +38,7 @@ type VulnerabilityReviewer interface {
 type projectAgentController interface {
 	PauseProject(context.Context, string, string, string) (int, error)
 	ResumeProject(context.Context, string, string) (int, error)
+	CancelAssetHTTPTriage(string) bool
 }
 
 type projectCampaignController interface {
@@ -566,6 +567,15 @@ func (h *BusinessHandler) DeleteProject(c *gin.Context) {
 	conversations, _ := h.db.ListProjectConversations(c.Request.Context(), projectID, user.ID)
 	for _, conversation := range conversations {
 		_, _ = cancelConversationWork(h.manager, h.jobs, conversation.ID, user.ID)
+	}
+	if err := cancelProjectAgentWork(
+		c.Request.Context(),
+		h.projectAgentController,
+		projectID,
+		user.ID,
+	); err != nil {
+		internalError(c, "project_agent_stop_failed", "停止项目后台任务失败，已取消删除")
+		return
 	}
 	if err := h.db.DeleteProject(c.Request.Context(), c.Param("id"), user.ID); err != nil {
 		respondMutationError(c, err, "project_not_found", "项目不存在", "delete_project_failed", "删除项目失败")

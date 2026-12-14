@@ -88,6 +88,7 @@ func (builder *PlanningBriefBuilder) BuildBrief(
 	versionParts := []string{
 		"project:" + project.ID + ":" + fmt.Sprintf("%d", project.UpdatedAt.UnixNano()),
 	}
+	barrierVersionParts := []string{"project-status:" + strings.TrimSpace(project.Status)}
 	constraints := splitProjectConstraints(project)
 	constraintsTruncated := len(constraints) > planningBriefConstraintLimit
 	constraints = briefTake(constraints, planningBriefConstraintLimit)
@@ -171,6 +172,25 @@ func (builder *PlanningBriefBuilder) BuildBrief(
 	}
 	for _, fact := range facts {
 		versionParts = append(versionParts, "fact:"+fact.ID+":"+fmt.Sprintf("%d", fact.UpdatedAt.UnixNano()))
+		if isPlanningConstraintFact(fact) &&
+			database.ProjectFactLifecycleStatus(fact) == database.ProjectFactLifecycleConfirmed {
+			barrierVersionParts = append(
+				barrierVersionParts,
+				"constraint:"+fact.ID+":"+fmt.Sprintf("%d", fact.UpdatedAt.UnixNano()),
+			)
+		}
+	}
+	factConstraints := planningConstraintFacts(facts)
+	if len(factConstraints) > 0 {
+		combined := normalizeBriefStrings(append(
+			append([]string(nil), brief.ProjectContext.Constraints...),
+			factConstraints...,
+		))
+		if len(combined) > planningBriefConstraintLimit {
+			constraintsTruncated = true
+			combined = briefTake(combined, planningBriefConstraintLimit)
+		}
+		brief.ProjectContext.Constraints = combined
 	}
 	var evidenceTruncated bool
 	brief.Evidence, evidenceTruncated = planningEvidence(facts)
@@ -203,6 +223,7 @@ func (builder *PlanningBriefBuilder) BuildBrief(
 	}
 	for _, item := range testResults {
 		versionParts = append(versionParts, "hypothesis:"+item.ID+":"+fmt.Sprintf("%d", item.UpdatedAt.UnixNano()))
+		barrierVersionParts = append(barrierVersionParts, "hypothesis-id:"+item.ID)
 	}
 	var workTruncated bool
 	brief.ActiveWork, brief.RecentOutcomes, workTruncated = planningWork(testResults)
@@ -227,7 +248,13 @@ func (builder *PlanningBriefBuilder) BuildBrief(
 	var unknownsTruncated bool
 	brief.Unknowns, unknownsTruncated = planningUnknowns(brief.ProjectContext.Goals, gaps)
 	brief.Runtime = builder.planningRuntime(ctx, project, asset, work)
-	brief.Scope.StateVersion = planningStateVersion(ctx, db, brief, versionParts)
+	brief.Scope.StateVersion = planningStateVersion(
+		ctx,
+		db,
+		brief,
+		versionParts,
+		barrierVersionParts,
+	)
 	brief.Truncated = evidenceTruncated ||
 		findingsTruncated ||
 		coverageTruncated ||
@@ -259,6 +286,44 @@ func splitProjectConstraints(project *database.Project) []string {
 		return []string{}
 	}
 	return normalizeBriefStrings(strings.Split(value, "\n"))
+}
+
+func isPlanningConstraintFact(fact database.ProjectFact) bool {
+	return strings.EqualFold(strings.TrimSpace(fact.MemoryKind), "constraint") ||
+		strings.EqualFold(strings.TrimSpace(fact.FactType), "constraint")
+}
+
+func planningConstraintFacts(facts []database.ProjectFact) []string {
+	items := make([]database.ProjectFact, 0)
+	for _, fact := range facts {
+		if !isPlanningConstraintFact(fact) ||
+			database.ProjectFactLifecycleStatus(fact) != database.ProjectFactLifecycleConfirmed {
+			continue
+		}
+		items = append(items, fact)
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		left := strings.TrimSpace(items[i].Key)
+		right := strings.TrimSpace(items[j].Key)
+		if left != right {
+			return left < right
+		}
+		return items[i].ID < items[j].ID
+	})
+	constraints := make([]string, 0, len(items))
+	for _, fact := range items {
+		key := strings.TrimSpace(fact.Key)
+		body := truncateProjectText(projectFactBody(fact), planningBriefTextRunes)
+		switch {
+		case key != "" && body != "":
+			constraints = append(constraints, key+": "+body)
+		case key != "":
+			constraints = append(constraints, key)
+		case body != "":
+			constraints = append(constraints, body)
+		}
+	}
+	return normalizeBriefStrings(constraints)
 }
 
 func planningAssetContext(
@@ -802,6 +867,7 @@ func planningStateVersion(
 	db *database.DB,
 	brief *planning.PlanningBrief,
 	parts []string,
+	barrierParts []string,
 ) string {
 	if brief == nil {
 		return ""
@@ -811,19 +877,95 @@ func planningStateVersion(
 	if scope.Kind == planning.ScopeAsset {
 		scopeKey = database.PlanningAssetScope(scope.AssetID)
 	}
+	planningVersionPart := ""
 	if version, err := db.GetPlanningVersion(ctx, scope.ProjectID, scopeKey); err == nil {
-		parts = append(parts, fmt.Sprintf("planning:%s:%d", scopeKey, version))
+		planningVersionPart = fmt.Sprintf("planning:%s:%d", scopeKey, version)
+	}
+	fullParts := append([]string(nil), parts...)
+	if planningVersionPart != "" {
+		fullParts = append(fullParts, planningVersionPart)
 	}
 	snapshot := *brief
 	snapshot.Scope.StateVersion = ""
 	snapshot.Scope.GeneratedAt = time.Time{}
 	snapshot.EstimatedTokens = 0
 	if encoded, err := json.Marshal(snapshot); err == nil {
-		parts = append(parts, "brief:"+string(encoded))
+		fullParts = append(fullParts, "brief:"+string(encoded))
 	}
+	fullHash := planningVersionHash(fullParts)
+
+	barrierSnapshot := *brief
+	barrierSnapshot.Scope = planning.Scope{
+		Kind:      brief.Scope.Kind,
+		ProjectID: brief.Scope.ProjectID,
+		AssetID:   brief.Scope.AssetID,
+	}
+	barrierSnapshot.ProjectContext = planning.ProjectContext{
+		Name:        brief.ProjectContext.Name,
+		Description: brief.ProjectContext.Description,
+		Goals:       append([]planning.Goal(nil), brief.ProjectContext.Goals...),
+		Constraints: append([]string(nil), brief.ProjectContext.Constraints...),
+	}
+	barrierSnapshot.Evidence = planning.EvidenceContext{}
+	barrierSnapshot.Findings = nil
+	barrierSnapshot.Unknowns = nil
+	barrierSnapshot.DeadEnds = nil
+	barrierSnapshot.Coverage = planning.CoverageContext{}
+	barrierSnapshot.ActiveWork = nil
+	barrierSnapshot.RecentOutcomes = nil
+	barrierSnapshot.EstimatedTokens = 0
+	barrierSnapshot.Truncated = false
+	if brief.AssetContext != nil {
+		barrierSnapshot.AssetContext = &planning.AssetContext{
+			ID:                 brief.AssetContext.ID,
+			Label:              brief.AssetContext.Label,
+			Kind:               brief.AssetContext.Kind,
+			Value:              brief.AssetContext.Value,
+			Status:             brief.AssetContext.Status,
+			AuthorizationState: brief.AssetContext.AuthorizationState,
+			WorkState:          brief.AssetContext.WorkState,
+			WorkStateReason:    brief.AssetContext.WorkStateReason,
+		}
+	} else {
+		barrierSnapshot.AssetContext = nil
+	}
+	barrierSnapshot.Runtime = planning.RuntimeContext{
+		WorkProfile:    brief.Runtime.WorkProfile,
+		CapabilityMode: brief.Runtime.CapabilityMode,
+		Capabilities:   append([]string(nil), brief.Runtime.Capabilities...),
+		BudgetStatus:   brief.Runtime.BudgetStatus,
+		Authorization:  brief.Runtime.Authorization,
+		AssetStatus:    brief.Runtime.AssetStatus,
+	}
+	barrierVersionParts := append([]string(nil), barrierParts...)
+	if encoded, err := json.Marshal(barrierSnapshot); err == nil {
+		barrierVersionParts = append(barrierVersionParts, "barrier:"+string(encoded))
+	}
+	return planningStateVersionPrefix +
+		planningVersionHash(barrierVersionParts) +
+		":" +
+		fullHash
+}
+
+const planningStateVersionPrefix = "v2:"
+
+func planningVersionHash(parts []string) string {
+	parts = append([]string(nil), parts...)
 	sort.Strings(parts)
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:12])
+}
+
+func splitPlanningStateVersion(value string) (barrier string, full string, encoded bool) {
+	value = strings.TrimSpace(value)
+	parts := strings.Split(value, ":")
+	if len(parts) == 3 &&
+		parts[0] == strings.TrimSuffix(planningStateVersionPrefix, ":") &&
+		strings.TrimSpace(parts[1]) != "" &&
+		strings.TrimSpace(parts[2]) != "" {
+		return strings.TrimSpace(parts[1]), strings.TrimSpace(parts[2]), true
+	}
+	return "", value, false
 }
 
 func planningReferencesFromStrings(values []string) []planning.Reference {

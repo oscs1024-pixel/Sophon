@@ -36,6 +36,39 @@ agent:
   max_tool_calls: 0 # 单轮工具调用上限；0=不限
   max_hypotheses: 200 # 项目活跃测试假设上限；0=不限
   subagent_max_concurrency: 3 # 并发 Worker/子 Agent 数量上限
+  active_asset_window: 0 # 同一会话最多并发持有的 Web 资产数；0=自动 min(子 Agent 并发数,3)
+  # 场景预算；0=不限。仅覆盖内置 Work Profile 的 budget。
+  work_profile_budgets:
+    web_pentest:
+      minutes: 120
+      hypotheses: 30
+      active_hypotheses: 10
+      worker_minutes: 0
+      worker_tool_calls: 0
+    source_audit:
+      minutes: 0
+      hypotheses: 0
+      active_hypotheses: 10
+      worker_minutes: 120
+      worker_tool_calls: 600
+    binary_static:
+      minutes: 0
+      hypotheses: 0
+      active_hypotheses: 10
+      worker_minutes: 90
+      worker_tool_calls: 400
+    binary_dynamic:
+      minutes: 0
+      hypotheses: 0
+      active_hypotheses: 4
+      worker_minutes: 30
+      worker_tool_calls: 200
+    project_correlation:
+      minutes: 0
+      hypotheses: 0
+      active_hypotheses: 10
+      worker_minutes: 60
+      worker_tool_calls: 300
   subagent_max_tool_calls: 80 # 单个 Planner/Worker 最大工具调用次数
   subagent_max_duration_seconds: 1800 # 单个 Planner/Worker 最长实际耗时
   subagent_max_cpu_seconds: 900 # 单次受限进程组允许累计消耗的 CPU 秒数
@@ -47,6 +80,9 @@ agent:
     api_key: "" # 兼容旧版单 Key 配置；配置 api_keys 后忽略此项
     api_keys: [] # 可配置多个 Key，请求失败时按列表顺序切换
     model: deepseek-chat
+    main_model: deepseek-chat # 主 Agent 模型；留空时回退 model
+    planner_model: deepseek-chat # Planner 模型；留空时回退 model
+    worker_model: deepseek-chat # Worker/子 Agent 模型；留空时回退 model
     allow_private_network: false # 本地 Ollama/私网模型地址需要显式开启
     timeout_seconds: 120
 

@@ -189,20 +189,22 @@ deploy_frontend() {
 }
 
 sync_tools() {
-  info "同步 tools/、customTools/ 和 Tool Catalog"
+  info "同步 roles/、tools/、customTools/ 和 Tool Catalog"
   COPYFILE_DISABLE=1 tar \
     -C "$ROOT_DIR" \
     -czf "$TOOLS_TAR" \
     --exclude='tools/*.bak.*' \
     --exclude='customTools/**/*.bak.*' \
+    --exclude='roles/**/*.bak.*' \
     --exclude='customTools/**/__pycache__' \
     --exclude='tools/__pycache__' \
     --exclude='tools/**/__pycache__' \
-    tools customTools
+    roles tools customTools
   docker exec "$CONTAINER" env APP_ROOT="$APP_ROOT" sh -lc '
     set -eu
     mkdir -p "$APP_ROOT/tools" "$APP_ROOT/tools/catalog" \
-      "$APP_ROOT/customTools/definitions" "$APP_ROOT/customTools/scripts"
+      "$APP_ROOT/customTools/definitions" "$APP_ROOT/customTools/scripts" \
+      "$APP_ROOT/roles"
   '
   docker cp "$TOOLS_TAR" "${CONTAINER}:/tmp/"
   docker exec "$CONTAINER" env APP_ROOT="$APP_ROOT" TAR_PATH="/tmp/$(basename "$TOOLS_TAR")" sh -lc '

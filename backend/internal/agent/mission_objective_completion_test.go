@@ -108,11 +108,8 @@ func TestMissionObjectiveCompletionSubagentEntryToolsDependOnMode(t *testing.T) 
 		})
 		markMissionObjectiveComplete(ctx, "finding-1", "已完成")
 		allowed, reason := service.missionToolDecision(ctx, "pent_agent_execute_hypothesis", nil)
-		if mode == agentModeFast && allowed {
-			t.Fatalf("Fast 模式不应暴露子 Agent 入口: %s", reason)
-		}
-		if mode == agentModeDeep && !allowed {
-			t.Fatalf("协调模式应暴露子 Agent 入口: %s", reason)
+		if allowed {
+			t.Fatalf("%s 模式不应暴露主 Agent 子 Agent 入口: %s", mode, reason)
 		}
 	}
 }

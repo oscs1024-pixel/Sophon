@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	agentpkg "sophon/internal/agent"
 	"sophon/internal/database"
 	"sophon/internal/task"
 
@@ -226,4 +227,50 @@ func TestStreamTaskDetachesOnClientDisconnect(t *testing.T) {
 		t.Fatalf("客户端断开后后台任务应继续运行: %+v", taskItem.Snapshot())
 	}
 	taskItem.Cancel()
+}
+
+func TestAssistantDraftPersisterSavesRunningMainAgentContent(t *testing.T) {
+	db, err := database.Open(filepath.Join(t.TempDir(), "chat-draft.db"))
+	if err != nil {
+		t.Fatalf("打开测试数据库失败: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := db.CreateProject(ctx, database.Project{
+		ID: "project-chat-draft", OwnerUserID: "user-1", Name: "对话草稿",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateConversation(ctx, database.Conversation{
+		ID: "conv-chat-draft", OwnerUserID: "user-1",
+		ProjectID: "project-chat-draft", Title: "对话草稿",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	messageID := "assistant-chat-draft"
+	if err := db.AddMessage(ctx, database.Message{
+		ID: messageID, ConversationID: "conv-chat-draft", Role: "assistant",
+		CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	draft := newAssistantDraftPersister(db, messageID, time.Second)
+	draft.Observe(agentpkg.Event{
+		Type: "response_delta", Message: "主 Agent 正在执行。",
+		Data: map[string]interface{}{"agentKind": "mainagent"},
+	})
+	draft.Observe(agentpkg.Event{
+		Type: "response_delta", Message: "不应写入",
+		Data: map[string]interface{}{"agentKind": "worker"},
+	})
+	messages, err := db.GetMessages(ctx, "conv-chat-draft", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 1 || messages[0].Content != "主 Agent 正在执行。" {
+		t.Fatalf("运行中正文未增量落库: %+v", messages)
+	}
 }

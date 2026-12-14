@@ -8,8 +8,9 @@ import (
 )
 
 const (
-	planningInvocationStrategic   = "strategic"
-	planningInvocationIncremental = "incremental"
+	planningInvocationStrategic    = "strategic"
+	planningInvocationIncremental  = "incremental"
+	planningStrategicRequiredEvent = "planning.strategic_required"
 )
 
 type planningInvocation struct {
@@ -35,7 +36,8 @@ func resolvePlanningInvocation(
 			"mission.activate",
 			"mission.resume",
 			"mission.update_objective",
-			"goal.proved":
+			"goal.proved",
+			planningStrategicRequiredEvent:
 			return planningInvocation{
 				Kind:   planningInvocationStrategic,
 				Reason: "Mission 级事件 " + event.Kind,

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	agentpkg "sophon/internal/agent"
@@ -1346,6 +1347,24 @@ func (h *ChatHandler) Stream(c *gin.Context) {
 		internalError(c, "save_agent_mode_failed", "保存 Agent 模式失败")
 		return
 	}
+	attachmentIDs := normalizeIDList(request.AttachmentIDs)
+	if len(attachmentIDs) > 0 {
+		count, err := h.db.CountUnlinkedAttachmentsByIDs(
+			c.Request.Context(),
+			conversation.ID,
+			attachmentIDs,
+		)
+		if err != nil {
+			taskItem.Cancel()
+			internalError(c, "validate_attachments_failed", "校验附件失败")
+			return
+		}
+		if count != len(attachmentIDs) {
+			taskItem.Cancel()
+			badRequest(c, "invalid_attachment_scope", "附件不属于当前会话，请重新上传后再发送")
+			return
+		}
+	}
 
 	now := time.Now().UTC()
 	userMessageID := strings.TrimSpace(request.EditMessageID)
@@ -1385,15 +1404,21 @@ func (h *ChatHandler) Stream(c *gin.Context) {
 		}
 		userMessageID = userMessage.ID
 	}
-	if ids := normalizeIDList(request.AttachmentIDs); len(ids) > 0 {
-		if _, err := h.db.LinkAttachments(
+	if len(attachmentIDs) > 0 {
+		linked, err := h.db.LinkAttachments(
 			c.Request.Context(),
 			conversation.ID,
 			userMessageID,
-			ids,
-		); err != nil {
+			attachmentIDs,
+		)
+		if err != nil {
 			taskItem.Cancel()
 			internalError(c, "link_attachments_failed", "关联附件失败")
+			return
+		}
+		if linked != len(attachmentIDs) {
+			taskItem.Cancel()
+			badRequest(c, "invalid_attachment_scope", "附件不属于当前会话，请重新上传后再发送")
 			return
 		}
 	}
@@ -1902,12 +1927,18 @@ func (h *ChatHandler) runWithOptions(
 	options agentpkg.RunOptions,
 	completion func(error),
 ) {
+	assistantDraft := newAssistantDraftPersister(
+		h.db,
+		assistantMessageID,
+		time.Second,
+	)
 	_, err := h.agent.RunWithOptions(
 		taskItem.Context(),
 		conversationID,
 		userID,
 		assistantMessageID,
 		func(event agentpkg.Event) error {
+			assistantDraft.Observe(event)
 			taskItem.Publish(task.Event{
 				Type:    event.Type,
 				Message: event.Message,
@@ -2036,6 +2067,63 @@ func (h *ChatHandler) runWithOptions(
 	if completion != nil {
 		completion(nil)
 	}
+}
+
+type assistantDraftPersister struct {
+	mu        sync.Mutex
+	db        *database.DB
+	messageID string
+	interval  time.Duration
+	content   strings.Builder
+	lastWrite time.Time
+}
+
+func newAssistantDraftPersister(
+	db *database.DB,
+	messageID string,
+	interval time.Duration,
+) *assistantDraftPersister {
+	return &assistantDraftPersister{
+		db:        db,
+		messageID: strings.TrimSpace(messageID),
+		interval:  interval,
+	}
+}
+
+func (p *assistantDraftPersister) Observe(event agentpkg.Event) {
+	if p == nil || p.db == nil || p.messageID == "" ||
+		event.Type != "response_delta" || strings.TrimSpace(event.Message) == "" {
+		return
+	}
+	if event.Data != nil &&
+		!strings.EqualFold(strings.TrimSpace(fmt.Sprint(event.Data["agentKind"])), "mainagent") {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.content.WriteString(event.Message)
+	now := time.Now()
+	if !p.lastWrite.IsZero() && now.Sub(p.lastWrite) < p.interval {
+		return
+	}
+	p.flushLocked(now)
+}
+
+func (p *assistantDraftPersister) flushLocked(now time.Time) {
+	if p == nil || p.db == nil || p.messageID == "" || p.content.Len() == 0 {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := p.db.UpdateMessageContent(
+		writeCtx,
+		p.messageID,
+		p.content.String(),
+		"",
+	); err != nil {
+		return
+	}
+	p.lastWrite = now
 }
 
 func (h *ChatHandler) resolveConversation(

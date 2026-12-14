@@ -31,10 +31,12 @@ type ZhiziRuntimeState struct {
 }
 
 type PlanningState struct {
-	mu       sync.Mutex
-	ScopeKey string
-	Owner    string
-	Version  int
+	mu                    sync.Mutex
+	ScopeKey              string
+	Owner                 string
+	Version               int
+	decisionFailures      int
+	fallbackWaitSubmitted bool
 }
 
 func NewPlanningState(scopeKey, owner string, version int) *PlanningState {
@@ -61,6 +63,43 @@ func (s *PlanningState) SetVersion(version int) {
 	s.mu.Lock()
 	s.Version = version
 	s.mu.Unlock()
+}
+
+func (s *PlanningState) RecordDecisionFailure() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.decisionFailures++
+	return s.decisionFailures
+}
+
+func (s *PlanningState) ResetDecisionFailures() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.decisionFailures = 0
+	s.mu.Unlock()
+}
+
+func (s *PlanningState) MarkFallbackWaitSubmitted() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.fallbackWaitSubmitted = true
+	s.mu.Unlock()
+}
+
+func (s *PlanningState) FallbackWaitSubmitted() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.fallbackWaitSubmitted
 }
 
 // ProgressFunc forwards a child-agent event to the active run stream.

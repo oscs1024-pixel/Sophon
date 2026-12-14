@@ -39,12 +39,15 @@ func FindDuplicateDirection(
 			hasNovelPlanningEvidence(candidate.LineageRefs, item.EvidenceRefs) {
 			continue
 		}
-		if sameTestSurface(candidate.TestSurface, item.TestSurface) {
-			return DuplicateMatch{
-				Existing: item,
-				Reason:   "相同 endpoint/method/parameter/test_case/test_dimension 已存在",
-				Score:    1,
-			}, true
+		if candidate.TestSurface != nil && item.TestSurface != nil {
+			if sameTestSurface(candidate.TestSurface, item.TestSurface) {
+				return DuplicateMatch{
+					Existing: item,
+					Reason:   "相同 endpoint/method/parameter/test_case/test_dimension 已存在",
+					Score:    1,
+				}, true
+			}
+			continue
 		}
 		objectiveScore := directionSimilarity(candidate.Dimension, item.Objective)
 		sameTechnique := strings.EqualFold(
@@ -127,6 +130,10 @@ func directionSimilarity(left, right string) float64 {
 		}
 	}
 	return float64(2*intersection) / float64(len(leftTokens)+len(rightTokens))
+}
+
+func DirectionSimilarity(left, right string) float64 {
+	return directionSimilarity(left, right)
 }
 
 func directionTokens(value string) map[string]bool {

@@ -83,13 +83,22 @@ func TestMissionStateAggregatesExistingProjectState(t *testing.T) {
 	); err != nil {
 		t.Fatalf("写入 Planner Todo 失败: %v", err)
 	}
-	if _, err := service.db.EnqueueAgentTrigger(ctx, database.AgentTrigger{
-		ConversationID: "mission-conversation",
-		ProjectID:      "mission-project",
-		Kind:           database.AgentTriggerHeartbeat,
-		DedupeKey:      "mission-state-test",
+	mission, err := service.db.EnsureMissionForProject(ctx, "mission-project", "mission-user")
+	if err != nil {
+		t.Fatalf("创建 Mission 失败: %v", err)
+	}
+	if _, err := service.db.AppendMissionEvent(ctx, database.MissionEvent{
+		MissionID:     mission.ID,
+		Kind:          plannerTriggerEventPrefix + database.AgentTriggerHeartbeat,
+		AggregateType: "agent_trigger",
+		AggregateID:   "mission-state-trigger",
+		Payload: map[string]interface{}{
+			"triggerId":   "mission-state-trigger",
+			"triggerKind": database.AgentTriggerHeartbeat,
+		},
+		DedupeKey: "mission-state-test",
 	}); err != nil {
-		t.Fatalf("写入 Trigger 失败: %v", err)
+		t.Fatalf("写入 MissionEvent 失败: %v", err)
 	}
 	if err := service.db.UpsertAgentOrchestration(ctx, database.AgentOrchestration{
 		ConversationID: "mission-conversation",

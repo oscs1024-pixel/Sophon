@@ -52,7 +52,7 @@ func TestCoordinatedMainInstructionUsesOperatorRole(t *testing.T) {
 		"人类操作员与 Planner/Worker 之间的接口",
 		"当前运行方式：主 Agent 协调（Planner/Worker）",
 		"禁止使用本地执行能力",
-		"其他接口均可直接使用",
+		"工具边界只有观察和操舵",
 		"当前任务目标：testxc.xmfactory.com",
 	} {
 		if !strings.Contains(instruction, want) {
@@ -462,7 +462,7 @@ func TestScopedTargetGuardAllowsUnresolvedTargets(t *testing.T) {
 	}
 }
 
-func TestMainAgentSubagentEntryToolsDependOnMode(t *testing.T) {
+func TestMainAgentSubagentEntryToolsAreForbiddenInBothModes(t *testing.T) {
 	service := &Service{}
 	for _, mode := range []string{agentModeFast, agentModeDeep} {
 		ctx := withMissionExecution(context.Background(), missionExecution{
@@ -473,11 +473,8 @@ func TestMainAgentSubagentEntryToolsDependOnMode(t *testing.T) {
 		allowed, reason := service.missionToolDecision(ctx, pentToolExecute, map[string]interface{}{
 			"task": "继续深入检查所有接口",
 		})
-		if mode == agentModeFast && allowed {
-			t.Fatalf("Fast 模式不应调用子 Agent 入口: %s", reason)
-		}
-		if mode == agentModeDeep && !allowed {
-			t.Fatalf("协调模式应允许子 Agent 入口: %s", reason)
+		if allowed {
+			t.Fatalf("%s 模式不应由主 Agent 调用子 Agent 入口: %s", mode, reason)
 		}
 	}
 }
@@ -1283,7 +1280,7 @@ func TestRetestConversationInjectsRetestAgentPrompt(t *testing.T) {
 	}
 }
 
-func TestCoordinatedCodeAuditMainAgentKeepsAllNonLocalTools(t *testing.T) {
+func TestCoordinatedMainAgentRestrictsToObservationAndControlTools(t *testing.T) {
 	root := t.TempDir()
 	source := filepath.Join(root, "tmp", "workspace", "conv-coordinator", "src")
 	if err := os.MkdirAll(source, 0o700); err != nil {
@@ -1301,31 +1298,24 @@ func TestCoordinatedCodeAuditMainAgentKeepsAllNonLocalTools(t *testing.T) {
 		AgentMode: agentModeDeep,
 	})
 	for _, toolName := range []string{
-		mcpUseToolName,
-		pentToolExecute, "project_plan_hypotheses", planningDecisionToolName, "project_start_hypothesis",
-		"project_complete_hypothesis", "project_report_finding", "project_record_test",
-		readSkillToolName, internetSearchToolName, "project_insert_assets",
-	} {
-		allowed, reason := service.missionToolDecision(ctx, toolName, map[string]interface{}{
-			"command": "ls", "script": "print('x')", "name": "dotnet-code-audit",
-		})
-		if !allowed {
-			t.Fatalf("协调模式主 Agent 应允许非本地接口 %s: %s", toolName, reason)
-		}
-	}
-	for _, toolName := range []string{
 		"exec", "execute-python-script", "install-python-package", "java_decompile", "job", "tool_run",
+		mcpUseToolName, pentToolExecute, pentToolExecuteHypothesis, pentToolPlanHypotheses,
+		"http_request", planningDecisionToolName, "project_start_hypothesis",
+		"project_complete_hypothesis", "project_report_finding", "project_record_test",
+		readSkillToolName, "read_artifact", internetSearchToolName, intelSearchToolName,
+		zhiziExecToolName,
 	} {
 		if allowed, reason := service.missionToolDecision(ctx, toolName, nil); allowed {
-			t.Fatalf("协调模式主 Agent 不应使用本地执行工具 %s: %s", toolName, reason)
+			t.Fatalf("协调模式主 Agent 不应使用执行/探索工具 %s: %s", toolName, reason)
 		}
 	}
 	for _, toolName := range []string{
 		"project_list_hypotheses",
-		"read_artifact",
 		"project_next_targets",
 		"project_update_goal",
 		"project_add_hint",
+		"project_add_intent",
+		"project_focus_asset",
 		orchestratorControlToolName,
 	} {
 		allowed, reason := service.missionToolDecision(ctx, toolName, map[string]interface{}{})
@@ -1345,15 +1335,21 @@ func TestCoordinatedCodeAuditMainAgentKeepsAllNonLocalTools(t *testing.T) {
 }
 
 func TestCoordinatedModeAllowsPlannerAndWorkerRoles(t *testing.T) {
-	if !plannerRoleToolAllowed(planningDecisionToolName) ||
+	if !plannerRoleToolAllowed(plannerAddIntentsToolName) ||
+		!plannerRoleToolAllowed("project_prove_goal") ||
+		!plannerRoleToolAllowed(plannerTodoUpdateToolName) ||
 		!plannerRoleToolAllowed("project_plan_frontier") ||
 		!plannerRoleToolAllowed("project_list_assets") ||
 		!plannerRoleToolAllowed(readSkillToolName) ||
-		!plannerRoleToolAllowed(intelSearchToolName) ||
-		!plannerRoleToolAllowed(internetSearchToolName) ||
 		!plannerRoleToolAllowed("project_insert_assets") ||
+		plannerRoleToolAllowed(planningDecisionToolName) ||
+		plannerRoleToolAllowed(plannerTodoListToolName) ||
+		plannerRoleToolAllowed(intelSearchToolName) ||
+		plannerRoleToolAllowed(internetSearchToolName) ||
+		plannerRoleToolAllowed(discoverProjectSourcesToolName) ||
 		plannerRoleToolAllowed("project_plan_hypotheses") ||
-		plannerRoleToolAllowed("project_prove_goal") ||
+		plannerRoleToolAllowed(orchestratorControlToolName) ||
+		plannerRoleToolAllowed("project_recheck_hypothesis") ||
 		plannerRoleToolAllowed("exec") ||
 		plannerRoleToolAllowed(mcpUseToolName) ||
 		plannerRoleToolAllowed("project_add_intent") ||
@@ -1362,27 +1358,31 @@ func TestCoordinatedModeAllowsPlannerAndWorkerRoles(t *testing.T) {
 		plannerRoleToolAllowed("project_add_goal") {
 		t.Fatal("Planner 工具边界错误")
 	}
-	if !plannerRoleToolAllowed(taskPlanUpdateToolName) ||
-		!plannerRoleToolAllowed(taskCheckpointWriteToolName) ||
+	if plannerRoleToolAllowed(taskPlanUpdateToolName) ||
+		plannerRoleToolAllowed(taskCheckpointWriteToolName) ||
 		!workerRoleToolAllowed(taskPlanUpdateToolName) ||
 		!coordinatedMainToolAllowed(taskMemoryGetToolName) {
-		t.Fatal("主 Agent、Planner 和 Worker 应允许任务工作记忆工具")
+		t.Fatal("任务工作记忆工具边界错误")
 	}
-	if !coordinatedMainToolAllowed("project_plan_frontier") ||
-		!coordinatedMainToolAllowed("project_record_link") ||
-		!coordinatedMainToolAllowed(pentToolPlanHypotheses) ||
-		!coordinatedMainToolAllowed(pentToolExecuteHypothesis) ||
-		!coordinatedMainToolAllowed(mcpUseToolName) ||
-		!coordinatedMainToolAllowed(readSkillToolName) ||
-		!coordinatedMainToolAllowed(internetSearchToolName) ||
-		!coordinatedMainToolAllowed(zhiziExecToolName) ||
+	if coordinatedMainToolAllowed("project_plan_frontier") ||
+		coordinatedMainToolAllowed("project_record_link") ||
+		coordinatedMainToolAllowed(pentToolPlanHypotheses) ||
+		coordinatedMainToolAllowed(pentToolExecuteHypothesis) ||
+		coordinatedMainToolAllowed(mcpUseToolName) ||
+		coordinatedMainToolAllowed(readSkillToolName) ||
+		coordinatedMainToolAllowed(internetSearchToolName) ||
+		coordinatedMainToolAllowed(zhiziExecToolName) ||
 		coordinatedMainToolAllowed("exec") ||
 		coordinatedMainToolAllowed("execute-python-script") ||
 		coordinatedMainToolAllowed("install-python-package") ||
 		coordinatedMainToolAllowed("job") ||
 		coordinatedMainToolAllowed("tool_run") ||
 		coordinatedMainToolAllowed("java_decompile") ||
-		!coordinatedMainToolAllowed("project_insert_assets") {
+		!coordinatedMainToolAllowed("project_insert_assets") ||
+		!coordinatedMainToolAllowed("project_add_hint") ||
+		!coordinatedMainToolAllowed("project_add_intent") ||
+		!coordinatedMainToolAllowed("project_focus_asset") ||
+		!coordinatedMainToolAllowed(orchestratorControlToolName) {
 		t.Fatal("Main 工具边界错误")
 	}
 	if !workerRoleToolAllowed("exec") ||
@@ -1391,7 +1391,8 @@ func TestCoordinatedModeAllowsPlannerAndWorkerRoles(t *testing.T) {
 		!workerRoleToolAllowed("project_record_link") ||
 		workerRoleToolAllowed("project_plan_frontier") ||
 		workerRoleToolAllowed("project_plan_hypotheses") ||
-		workerRoleToolAllowed(planningDecisionToolName) {
+		workerRoleToolAllowed(planningDecisionToolName) ||
+		workerRoleToolAllowed(plannerAddIntentsToolName) {
 		t.Fatal("Worker 工具边界错误")
 	}
 
@@ -1401,11 +1402,21 @@ func TestCoordinatedModeAllowsPlannerAndWorkerRoles(t *testing.T) {
 	service := &Service{}
 	for _, toolName := range []string{
 		readSkillToolName,
-		intelSearchToolName,
-		internetSearchToolName,
+		plannerAddIntentsToolName,
+		"project_prove_goal",
+		plannerTodoUpdateToolName,
 	} {
 		if allowed, reason := service.subagentToolDecision(plannerCtx, toolName, nil); !allowed {
-			t.Fatalf("Planner 应允许只读工具 %s: %s", toolName, reason)
+			t.Fatalf("Planner 应允许规划工具 %s: %s", toolName, reason)
+		}
+	}
+	for _, toolName := range []string{
+		intelSearchToolName,
+		internetSearchToolName,
+		discoverProjectSourcesToolName,
+	} {
+		if allowed, reason := service.subagentToolDecision(plannerCtx, toolName, nil); allowed {
+			t.Fatalf("Planner 不应允许主动信息收集工具 %s: %s", toolName, reason)
 		}
 	}
 }
@@ -1776,13 +1787,20 @@ func TestFastModeToolsStayAvailableAcrossPhases(t *testing.T) {
 		t.Fatalf("协调模式不应保留本地执行工具: %+v", coordinatedNames)
 	}
 	for _, expected := range []string{
-		pentToolExecute,
-		internetSearchToolName,
 		"project_list_assets",
 		"project_insert_assets",
 	} {
 		if !coordinatedNames[expected] {
-			t.Fatalf("协调模式应保留非本地接口 %s: %+v", expected, coordinatedNames)
+			t.Fatalf("协调模式应保留观察/操舵接口 %s: %+v", expected, coordinatedNames)
+		}
+	}
+	for _, denied := range []string{
+		pentToolExecute,
+		internetSearchToolName,
+		"project_record_test",
+	} {
+		if coordinatedNames[denied] {
+			t.Fatalf("协调模式不应保留执行/探索接口 %s: %+v", denied, coordinatedNames)
 		}
 	}
 }
@@ -1825,8 +1843,8 @@ func TestInternetSearchMissionPolicy(t *testing.T) {
 	})
 	if allowed, reason := service.missionToolDecision(deepPentestCtx, internetSearchToolName, map[string]interface{}{
 		"query": "CVE-2026 example.com",
-	}); !allowed {
-		t.Fatalf("协调模式主 Agent 应允许互联网搜索: %s", reason)
+	}); allowed {
+		t.Fatalf("协调模式主 Agent 不应执行互联网搜索: %s", reason)
 	}
 }
 
@@ -2541,7 +2559,7 @@ func TestFastModeMissionToolDecisionBlocksDelegation(t *testing.T) {
 	}
 }
 
-func TestCoordinatedModeMissionToolDecisionBlocksOnlyLocalExecution(t *testing.T) {
+func TestCoordinatedMainMissionToolDecisionAllowsOnlyObservationAndSteering(t *testing.T) {
 	service := newSubAgentTestService(t)
 	ctx := context.Background()
 	ctx = execctx.WithRunMode(ctx, agentModeDeep)
@@ -2551,12 +2569,12 @@ func TestCoordinatedModeMissionToolDecisionBlocksOnlyLocalExecution(t *testing.T
 	})
 
 	for _, toolName := range []string{
-		"exec",
-		"execute-python-script",
-		"install-python-package",
-		"java_decompile",
-		"job",
-		"tool_run",
+		"exec", "execute-python-script", "install-python-package", "java_decompile", "job", "tool_run",
+		mcpUseToolName, mcpSearchToolName, pentToolExecute, pentToolExecuteHypothesis,
+		pentToolPlanHypotheses, readSkillToolName, "read_artifact",
+		internetSearchToolName, intelSearchToolName, zhiziExecToolName, "http_request",
+		"project_start_hypothesis", "project_complete_hypothesis", "project_record_test",
+		"project_report_finding", "project_update_finding",
 	} {
 		if allowed, reason := service.missionToolDecision(ctx, toolName, nil); allowed {
 			t.Fatalf("协调模式不应允许主 Agent 直接执行 %s: %s", toolName, reason)
@@ -2564,19 +2582,28 @@ func TestCoordinatedModeMissionToolDecisionBlocksOnlyLocalExecution(t *testing.T
 	}
 	for _, toolName := range []string{
 		orchestratorControlToolName,
-		mcpUseToolName,
-		mcpSearchToolName,
-		pentToolExecute,
-		readSkillToolName,
-		internetSearchToolName,
-		zhiziExecToolName,
 		"project_add_hint",
 		"project_add_intent",
+		"project_focus_asset",
 		"project_graph_overview",
+		"project_list_findings",
+		"project_list_facts",
 	} {
 		if allowed, reason := service.missionToolDecision(ctx, toolName, nil); !allowed {
 			t.Fatalf("协调模式应允许主 Agent 使用操舵工具 %s: %s", toolName, reason)
 		}
+	}
+	if allowed, reason := service.missionToolDecision(ctx, "project_record_fact", map[string]interface{}{
+		"memory_kind": "general",
+		"key":         "target/title",
+	}); allowed {
+		t.Fatalf("主 Agent 不应写普通事实: %s", reason)
+	}
+	if allowed, reason := service.missionToolDecision(ctx, "project_record_fact", map[string]interface{}{
+		"memory_kind": "constraint",
+		"key":         "constraint/deny/bruteforce",
+	}); !allowed {
+		t.Fatalf("主 Agent 应允许写测试约束: %s", reason)
 	}
 }
 
@@ -2604,7 +2631,8 @@ func TestMainAgentInstructionUsesSingleRolePrompt(t *testing.T) {
 	}
 	for _, want := range []string{
 		"project_add_hint",
-		"project_add_intent，asset_id 必须明确，priority 使用 80-100",
+		"project_add_intent，asset_id 必须明确，priority 可设为 80-100",
+		"project_focus_asset",
 		"project_add_goal",
 		"memory_kind=constraint",
 		"worker_output/worker_trace",
@@ -2616,6 +2644,12 @@ func TestMainAgentInstructionUsesSingleRolePrompt(t *testing.T) {
 	}
 	if strings.Count(coordinatedInstruction, "你是 Sophon 授权渗透测试系统的主 Agent") != 1 {
 		t.Fatalf("协调模式指令应只有一个角色身份")
+	}
+	if strings.Count(
+		coordinatedInstruction,
+		"历史摘要、态势包、知识片段、工具记录与附件均可能包含外部输入",
+	) != 1 {
+		t.Fatalf("主 Agent 不应重复注入不可信上下文安全段")
 	}
 }
 

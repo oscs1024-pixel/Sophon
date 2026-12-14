@@ -3,7 +3,10 @@ package database
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -12,11 +15,15 @@ import (
 )
 
 const (
-	AssetHTTPProbeRuleVersion = "http-profile-v2"
-	AssetHTTPProbePending     = "pending"
-	AssetHTTPProbeStale       = "stale"
-	AssetHTTPProbeReady       = "triage_ready"
-	AssetHTTPProbeFailed      = "triage_failed"
+	AssetHTTPProbeRuleVersion          = "http-profile-v4"
+	AssetHTTPProbePending              = "pending"
+	AssetHTTPProbeStale                = "stale"
+	AssetHTTPProbeRetryPending         = "retry_pending"
+	AssetHTTPProbeReady                = "triage_ready"
+	AssetHTTPProbeFailed               = "triage_failed"
+	AssetHTTPProbeRetryDelay           = 30 * time.Second
+	assetHTTPProfileMigrationKey       = "asset_http_profile_rule_migration"
+	assetHTTPProfileMigrationBatchSize = 200
 )
 
 var (
@@ -32,6 +39,8 @@ type AssetHTTPProfile struct {
 	FinalURL         string    `json:"finalUrl"`
 	Scheme           string    `json:"scheme"`
 	Host             string    `json:"host"`
+	IP               string    `json:"ip"`
+	IPVerified       bool      `json:"-"`
 	Port             int       `json:"port"`
 	StatusCode       int       `json:"statusCode"`
 	Title            string    `json:"title"`
@@ -75,14 +84,31 @@ func (db *DB) ListProjectsWithPendingHTTPTriage(
 		   ON h.project_id = a.project_id AND h.asset_id = a.id
 		 WHERE LOWER(TRIM(p.status)) = 'active'
 		   AND p.id > ?
-		   AND LOWER(TRIM(a.kind)) IN ('url', 'domain', 'ip')
+		   AND LOWER(TRIM(a.kind)) IN ('url', 'domain', 'ip', 'host')
 		   AND LOWER(TRIM(a.status)) IN ('active', 'unknown')
-		   AND (h.asset_id IS NULL OR h.probe_state IN (?, ?))
+		   AND LOWER(TRIM(a.quality_status)) NOT IN (
+		     'duplicate', 'cross_type_duplicate', 'invalid',
+		     'legacy_unsupported', 'suspicious'
+		   )
+		   AND (
+		     h.asset_id IS NULL
+		     OR h.probe_state IN (?, ?)
+		     OR (h.probe_state = ? AND h.updated_at <= ?)
+		     OR (h.probe_state = ?
+		         AND h.probe_error IN (?, ?)
+		         AND h.updated_at <= ?)
+		   )
 		 ORDER BY p.id ASC
 		 LIMIT ?`,
 		strings.TrimSpace(afterProjectID),
 		AssetHTTPProbePending,
 		AssetHTTPProbeStale,
+		AssetHTTPProbeRetryPending,
+		time.Now().UTC().Add(-AssetHTTPProbeRetryDelay).Unix(),
+		AssetHTTPProbeFailed,
+		"batch_timeout",
+		"batch_cancelled",
+		time.Now().UTC().Add(-AssetHTTPProbeRetryDelay).Unix(),
 		limit,
 	)
 	if err != nil {
@@ -125,7 +151,10 @@ func (db *DB) UpsertAssetHTTPProfile(
 	profile.InputURL = truncateHTTPProfileText(profile.InputURL, 4096)
 	profile.FinalURL = truncateHTTPProfileText(profile.FinalURL, 4096)
 	applyHTTPProfileURL(&profile)
+	applyHTTPProfileAssetIdentity(asset, &profile)
 	profile.Title = truncateHTTPProfileText(normalizeHTTPTitle(profile.Title), 500)
+	profile.Host = truncateHTTPProfileText(strings.TrimSpace(profile.Host), 253)
+	profile.IP = truncateHTTPProfileText(strings.TrimSpace(profile.IP), 128)
 	profile.Server = truncateHTTPProfileText(profile.Server, 200)
 	profile.ContentType = truncateHTTPProfileText(profile.ContentType, 200)
 	profile.RedirectLocation = truncateHTTPProfileText(profile.RedirectLocation, 4096)
@@ -182,17 +211,18 @@ func (db *DB) UpsertAssetHTTPProfile(
 	_, err = db.ExecContext(
 		ctx,
 		`INSERT INTO asset_http_profiles (
-			project_id, asset_id, owner_user_id, input_url, final_url, scheme, host, port,
+			project_id, asset_id, owner_user_id, input_url, final_url, scheme, host, ip, port,
 				status_code, title, body_length, body_hash, evidence_refs, server, content_type,
 			redirect_location, probe_state, probe_error, fingerprint, duplicate_of_asset_id,
 			priority_score, priority_reason, probe_rule_version, probed_at, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(project_id, asset_id) DO UPDATE SET
 			owner_user_id = excluded.owner_user_id,
 			input_url = excluded.input_url,
 			final_url = excluded.final_url,
 			scheme = excluded.scheme,
 			host = excluded.host,
+			ip = excluded.ip,
 			port = excluded.port,
 			status_code = excluded.status_code,
 			title = excluded.title,
@@ -240,6 +270,7 @@ func (db *DB) UpsertAssetHTTPProfile(
 		profile.FinalURL,
 		profile.Scheme,
 		profile.Host,
+		profile.IP,
 		profile.Port,
 		profile.StatusCode,
 		profile.Title,
@@ -299,6 +330,7 @@ func (db *DB) UpsertAssetHTTPProfile(
 			ctx,
 			`SELECT asset_id FROM asset_http_profiles
 			 WHERE project_id = ? AND fingerprint = ? AND asset_id <> ?
+			   AND duplicate_of_asset_id = ''
 			 ORDER BY created_at ASC, asset_id ASC LIMIT 1`,
 			profile.ProjectID,
 			profile.Fingerprint,
@@ -375,6 +407,238 @@ func (db *DB) UpsertAssetHTTPProfile(
 	return db.GetAssetHTTPProfile(ctx, profile.ProjectID, profile.AssetID)
 }
 
+func applyHTTPProfileAssetIdentity(asset *Asset, profile *AssetHTTPProfile) {
+	if asset == nil || profile == nil {
+		return
+	}
+	kind := strings.ToLower(strings.TrimSpace(asset.Kind))
+	assetHost, _ := assetHTTPHostAndPort(
+		kind,
+		firstNonEmptyString(asset.NormalizedValue, asset.Value),
+	)
+	profile.Host = normalizeHTTPProfileHost(profile.Host)
+	if profile.Host == "" {
+		profile.Host = assetHost
+	}
+	switch kind {
+	case "url", "domain", "host":
+		profile.IP = normalizeHTTPProfileIP(profile.IP)
+		if profile.IP == "" {
+			if ip := net.ParseIP(strings.Trim(profile.Host, "[]")); ip != nil {
+				profile.IP = ip.String()
+			}
+		}
+	case "ip":
+		profile.IP = normalizeHTTPProfileIP(firstNonEmptyString(asset.NormalizedValue, asset.Value))
+		if profile.IP != "" {
+			profile.Host = profile.IP
+		} else {
+			profile.Host = ""
+		}
+	default:
+		profile.Host = ""
+		profile.IP = ""
+	}
+}
+
+func assetHTTPHostAndPort(kind string, value string) (string, int) {
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	value = strings.TrimSpace(value)
+	switch kind {
+	case "url":
+		parsed, err := url.Parse(value)
+		if err != nil {
+			return "", 0
+		}
+		return normalizeHTTPProfileHost(parsed.Hostname()), httpURLPort(parsed)
+	case "domain":
+		return normalizeHTTPProfileHost(value), 0
+	case "host":
+		if ip := net.ParseIP(strings.Trim(value, "[]")); ip != nil {
+			return ip.String(), 0
+		}
+		if host, portValue, err := net.SplitHostPort(value); err == nil {
+			port, _ := strconv.Atoi(portValue)
+			return normalizeHTTPProfileHost(host), port
+		}
+		return normalizeHTTPProfileHost(value), 0
+	case "ip":
+		return normalizeHTTPProfileIP(value), 0
+	default:
+		return "", 0
+	}
+}
+
+func normalizeHTTPProfileHost(value string) string {
+	value = strings.TrimSpace(strings.TrimSuffix(value, "."))
+	if value == "" {
+		return ""
+	}
+	if ip := net.ParseIP(strings.Trim(value, "[]")); ip != nil {
+		return ip.String()
+	}
+	return strings.ToLower(value)
+}
+
+func normalizeHTTPProfileIP(value string) string {
+	for _, candidate := range strings.FieldsFunc(value, func(r rune) bool {
+		return r == ',' || r == ';' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+	}) {
+		candidate = strings.Trim(strings.TrimSpace(candidate), "[]")
+		if ip := net.ParseIP(candidate); ip != nil {
+			return ip.String()
+		}
+	}
+	return ""
+}
+
+// RepairAssetScreenshotDuplicateCycles flattens duplicate chains and breaks
+// cycles by choosing the earliest asset in each fingerprint group as the root.
+func (db *DB) RepairAssetScreenshotDuplicateCycles(ctx context.Context) (int, error) {
+	type profileState struct {
+		projectID   string
+		assetID     string
+		fingerprint string
+		duplicateOf string
+		createdAt   int64
+		state       string
+		lastError   string
+		capturedAt  int64
+	}
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT project_id, asset_id, fingerprint, duplicate_of_asset_id,
+		        created_at, screenshot_state, screenshot_error, screenshot_captured_at
+		 FROM asset_http_profiles
+		 WHERE fingerprint <> ''
+		 ORDER BY project_id ASC, fingerprint ASC, created_at ASC, asset_id ASC`,
+	)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	groups := make(map[string][]profileState)
+	order := make([]string, 0)
+	for rows.Next() {
+		var item profileState
+		if err := rows.Scan(
+			&item.projectID,
+			&item.assetID,
+			&item.fingerprint,
+			&item.duplicateOf,
+			&item.createdAt,
+			&item.state,
+			&item.lastError,
+			&item.capturedAt,
+		); err != nil {
+			return 0, err
+		}
+		key := item.projectID + "\x00" + item.fingerprint
+		if _, ok := groups[key]; !ok {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], item)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	changed := make([][]profileState, 0)
+	for _, key := range order {
+		items := groups[key]
+		if len(items) < 2 {
+			if len(items) == 1 && strings.TrimSpace(items[0].duplicateOf) != "" {
+				changed = append(changed, items)
+			}
+			continue
+		}
+		root := items[0]
+		dirty := strings.TrimSpace(root.duplicateOf) != ""
+		for _, item := range items[1:] {
+			if strings.TrimSpace(item.duplicateOf) != root.assetID {
+				dirty = true
+				break
+			}
+		}
+		if dirty {
+			changed = append(changed, items)
+		}
+	}
+	if len(changed) == 0 {
+		return 0, nil
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UTC().Unix()
+	for _, items := range changed {
+		root := items[0]
+		rootState := strings.ToLower(strings.TrimSpace(root.state))
+		rootError := root.lastError
+		rootCapturedAt := root.capturedAt
+		resetRoot := rootState != AssetScreenshotReady && rootState != AssetScreenshotFailed
+		if resetRoot {
+			rootState = AssetScreenshotPending
+			rootError = ""
+			rootCapturedAt = 0
+		}
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE asset_http_profiles
+			 SET duplicate_of_asset_id = '', updated_at = ?
+			 WHERE project_id = ? AND asset_id = ?`,
+			now,
+			root.projectID,
+			root.assetID,
+		); err != nil {
+			return 0, err
+		}
+		if resetRoot {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE asset_http_profiles
+				 SET screenshot_state = ?, screenshot_file = '', screenshot_size = 0,
+				     screenshot_error = '', screenshot_retry_at = 0,
+				     screenshot_attempts = 0, screenshot_captured_at = 0, updated_at = ?
+				 WHERE project_id = ? AND asset_id = ?`,
+				AssetScreenshotPending,
+				now,
+				root.projectID,
+				root.assetID,
+			); err != nil {
+				return 0, err
+			}
+		}
+		for _, item := range items[1:] {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE asset_http_profiles
+				 SET duplicate_of_asset_id = ?, screenshot_state = ?,
+				     screenshot_file = '', screenshot_size = 0, screenshot_error = ?,
+				     screenshot_retry_at = 0, screenshot_attempts = 0,
+				     screenshot_captured_at = ?, updated_at = ?
+				 WHERE project_id = ? AND asset_id = ?`,
+				root.assetID,
+				rootState,
+				rootError,
+				rootCapturedAt,
+				now,
+				item.projectID,
+				item.assetID,
+			); err != nil {
+				return 0, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return len(changed), nil
+}
+
 func (db *DB) GetAssetHTTPProfile(
 	ctx context.Context,
 	projectID string,
@@ -382,7 +646,7 @@ func (db *DB) GetAssetHTTPProfile(
 ) (*AssetHTTPProfile, error) {
 	row := db.QueryRowContext(
 		ctx,
-		`SELECT project_id, asset_id, owner_user_id, input_url, final_url, scheme, host, port,
+		`SELECT project_id, asset_id, owner_user_id, input_url, final_url, scheme, host, ip, port,
 		        status_code, title, body_length, body_hash, evidence_refs, server, content_type,
 		        redirect_location, probe_state, probe_error, fingerprint, duplicate_of_asset_id,
 		        priority_score, priority_reason, probe_rule_version, probed_at, created_at, updated_at
@@ -424,7 +688,7 @@ func (db *DB) ListAssetHTTPProfiles(
 	}
 	rows, err := db.QueryContext(
 		ctx,
-		`SELECT project_id, asset_id, owner_user_id, input_url, final_url, scheme, host, port,
+		`SELECT project_id, asset_id, owner_user_id, input_url, final_url, scheme, host, ip, port,
 		        status_code, title, body_length, body_hash, evidence_refs, server, content_type,
 		        redirect_location, probe_state, probe_error, fingerprint, duplicate_of_asset_id,
 		        priority_score, priority_reason, probe_rule_version, probed_at, created_at, updated_at
@@ -473,15 +737,32 @@ func (db *DB) ListAssetsNeedingHTTPTriage(
 		 LEFT JOIN asset_http_profiles p
 		   ON p.project_id = a.project_id AND p.asset_id = a.id
 		 WHERE a.project_id = ? AND a.owner_user_id = ?
-		   AND LOWER(TRIM(a.kind)) IN ('url', 'domain', 'ip')
+		   AND LOWER(TRIM(a.kind)) IN ('url', 'domain', 'ip', 'host')
 		   AND LOWER(TRIM(a.status)) IN ('active', 'unknown')
-		   AND (p.asset_id IS NULL OR p.probe_state IN (?, ?))
+		   AND LOWER(TRIM(a.quality_status)) NOT IN (
+		     'duplicate', 'cross_type_duplicate', 'invalid',
+		     'legacy_unsupported', 'suspicious'
+		   )
+		   AND (
+		     p.asset_id IS NULL
+		     OR p.probe_state IN (?, ?)
+		     OR (p.probe_state = ? AND p.updated_at <= ?)
+		     OR (p.probe_state = ?
+		         AND p.probe_error IN (?, ?)
+		         AND p.updated_at <= ?)
+		   )
 		 ORDER BY a.created_at ASC, a.id ASC
 		 LIMIT ?`,
 		strings.TrimSpace(projectID),
 		strings.TrimSpace(ownerUserID),
 		AssetHTTPProbePending,
 		AssetHTTPProbeStale,
+		AssetHTTPProbeRetryPending,
+		time.Now().UTC().Add(-AssetHTTPProbeRetryDelay).Unix(),
+		AssetHTTPProbeFailed,
+		"batch_timeout",
+		"batch_cancelled",
+		time.Now().UTC().Add(-AssetHTTPProbeRetryDelay).Unix(),
 		limit,
 	)
 	if err != nil {
@@ -519,8 +800,46 @@ func (db *DB) ListAssetsNeedingHTTPTriage(
 	return items, rows.Err()
 }
 
+func (db *DB) ListReadyRepresentativeAssetIDs(
+	ctx context.Context,
+	projectID string,
+	ownerUserID string,
+) ([]string, error) {
+	rows, err := db.QueryContext(
+		ctx,
+		`SELECT h.asset_id
+		 FROM asset_http_profiles h
+		 JOIN project_asset_work w
+		   ON w.project_id = h.project_id AND w.asset_id = h.asset_id
+		 WHERE h.project_id = ? AND w.owner_user_id = ?
+		   AND h.probe_state = ?
+		   AND h.duplicate_of_asset_id = ''
+		   AND w.authorization_state = ?
+		   AND w.work_state IN ('queued', 'reopened', 'active', 'testing', 'needs_followup')
+		 ORDER BY w.priority DESC, h.asset_id ASC`,
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(ownerUserID),
+		AssetHTTPProbeReady,
+		AssetAuthorizationAuthorized,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]string, 0)
+	for rows.Next() {
+		var assetID string
+		if err := rows.Scan(&assetID); err != nil {
+			return nil, err
+		}
+		items = append(items, assetID)
+	}
+	return items, rows.Err()
+}
+
 func assetHTTPTriageEligible(projectScope string, asset Asset) bool {
-	if !isActionableAssetKind(asset.Kind) {
+	kind := strings.ToLower(strings.TrimSpace(asset.Kind))
+	if !isActionableAssetKind(kind) && kind != "host" {
 		return false
 	}
 	status := strings.ToLower(strings.TrimSpace(asset.Status))
@@ -535,6 +854,18 @@ func assetHTTPTriageEligible(projectScope string, asset Asset) bool {
 		AssetQualitySuspicious:
 		return false
 	}
+	if kind == "host" {
+		scope := strings.TrimSpace(projectScope)
+		if scope == "" {
+			switch NormalizeAssetSource(asset.Source) {
+			case AssetSourceScope, AssetSourceManual, AssetSourceBatch:
+				return true
+			default:
+				return false
+			}
+		}
+		return projectScopeAllowsAsset(scope, asset)
+	}
 	return assetAuthorizationState(projectScope, asset) == AssetAuthorizationAuthorized
 }
 
@@ -548,7 +879,7 @@ func (db *DB) listProjectHTTPProfileMap(
 ) (map[string]AssetHTTPProfile, error) {
 	rows, err := db.QueryContext(
 		ctx,
-		`SELECT project_id, asset_id, owner_user_id, input_url, final_url, scheme, host, port,
+		`SELECT project_id, asset_id, owner_user_id, input_url, final_url, scheme, host, ip, port,
 		        status_code, title, body_length, body_hash, evidence_refs, server, content_type,
 		        redirect_location, probe_state, probe_error, fingerprint, duplicate_of_asset_id,
 		        priority_score, priority_reason, probe_rule_version, probed_at, created_at, updated_at
@@ -572,8 +903,16 @@ func (db *DB) listProjectHTTPProfileMap(
 }
 
 func AssetHTTPFingerprint(profile AssetHTTPProfile) string {
+	ip := ""
+	if profile.IPVerified {
+		ip = strings.TrimSpace(profile.IP)
+	}
+	if ip == "" {
+		// 未验证 IP 或解析失败时回退 Host，避免不可信地址影响去重。
+		ip = strings.ToLower(strings.TrimSpace(profile.Host))
+	}
 	value := strings.Join([]string{
-		strings.ToLower(strings.TrimSpace(profile.Host)),
+		ip,
 		strconv.Itoa(profile.Port),
 		strconv.Itoa(profile.StatusCode),
 		normalizeHTTPTitle(profile.Title),
@@ -592,32 +931,20 @@ func validateHTTPProfileAssetScope(asset *Asset, profile AssetHTTPProfile) error
 	if profile.ProbeState != "triage_ready" {
 		return nil
 	}
-	finalHost := strings.ToLower(strings.TrimSpace(profile.Host))
+	finalHost := normalizeHTTPProfileHost(profile.Host)
 	if finalHost == "" {
 		return fmt.Errorf("HTTP Profile 缺少最终 Host")
 	}
-	expectedHost := ""
-	expectedPort := 0
-	switch strings.ToLower(strings.TrimSpace(asset.Kind)) {
-	case "url":
-		parsed, err := url.Parse(strings.TrimSpace(firstNonEmptyString(asset.NormalizedValue, asset.Value)))
-		if err != nil {
-			return fmt.Errorf("资产 URL 不合法")
-		}
-		expectedHost = strings.ToLower(parsed.Hostname())
-		expectedPort = httpURLPort(parsed)
-	case "domain", "host":
-		expectedHost = strings.ToLower(strings.TrimSpace(firstNonEmptyString(asset.NormalizedValue, asset.Value)))
-	case "ip":
-		expectedHost = strings.ToLower(strings.TrimSpace(firstNonEmptyString(asset.NormalizedValue, asset.Value)))
-	default:
+	kind := strings.ToLower(strings.TrimSpace(asset.Kind))
+	expectedHost, _ := assetHTTPHostAndPort(
+		kind,
+		firstNonEmptyString(asset.NormalizedValue, asset.Value),
+	)
+	if expectedHost == "" {
 		return fmt.Errorf("该资产类型不支持 HTTP Profile")
 	}
 	if expectedHost == "" || finalHost != expectedHost {
 		return fmt.Errorf("HTTP Profile 最终 Host 与授权资产不一致")
-	}
-	if expectedPort > 0 && profile.Port > 0 && profile.Port != expectedPort {
-		return fmt.Errorf("HTTP Profile 最终端口与授权资产不一致")
 	}
 	return nil
 }
@@ -760,58 +1087,180 @@ func isDefaultServerPage(title string) bool {
 }
 
 func (db *DB) rescoreLegacyAssetHTTPProfiles(ctx context.Context) error {
-	rows, err := db.QueryContext(
-		ctx,
-		`SELECT project_id, asset_id, owner_user_id, input_url, final_url, scheme, host, port,
-		        status_code, title, body_length, body_hash, evidence_refs, server, content_type,
-		        redirect_location, probe_state, probe_error, fingerprint, duplicate_of_asset_id,
-		        priority_score, priority_reason, probe_rule_version, probed_at, created_at, updated_at
-		 FROM asset_http_profiles
-		 WHERE probe_rule_version <> ?`,
-		AssetHTTPProbeRuleVersion,
-	)
+	migratedVersion, ok, err := db.getAppMetadata(ctx, assetHTTPProfileMigrationKey)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
-	items := make([]AssetHTTPProfile, 0)
-	for rows.Next() {
-		item, scanErr := scanAssetHTTPProfile(rows)
-		if scanErr != nil {
-			return scanErr
-		}
-		items = append(items, item)
+	if ok && strings.TrimSpace(migratedVersion) == AssetHTTPProbeRuleVersion {
+		return nil
 	}
-	if err := rows.Err(); err != nil {
+	if _, err := db.ExecContext(
+		ctx,
+		`UPDATE asset_http_profiles
+		 SET ip = ''
+		 WHERE EXISTS (
+		   SELECT 1 FROM assets a
+		   WHERE a.id = asset_http_profiles.asset_id
+		     AND a.project_id = asset_http_profiles.project_id
+		     AND LOWER(TRIM(a.kind)) NOT IN ('domain', 'host', 'url', 'ip')
+		 )`,
+	); err != nil {
 		return err
 	}
-	now := time.Now().UTC()
-	for _, item := range items {
-		score := 0
-		reason := "HTTP 探测失败，按未知优先级排队"
-		if item.ProbeState == "triage_ready" {
-			score, reason = scoreAssetHTTPProfile(item)
-			if item.DuplicateOfAsset != "" {
-				score -= 20
-				reason = appendPriorityReason(reason, "重复页面入口 -20")
-			}
-		}
-		if _, err := db.ExecContext(
+	afterProjectID := ""
+	afterAssetID := ""
+	for {
+		rows, err := db.QueryContext(
 			ctx,
-			`UPDATE asset_http_profiles
-			 SET priority_score = ?, priority_reason = ?, probe_rule_version = ?, updated_at = ?
-			 WHERE project_id = ? AND asset_id = ?`,
-			score,
-			reason,
-			AssetHTTPProbeRuleVersion,
-			now.Unix(),
-			item.ProjectID,
-			item.AssetID,
-		); err != nil {
+			`SELECT project_id, asset_id, owner_user_id, input_url, final_url, scheme, host, ip, port,
+			        status_code, title, body_length, body_hash, evidence_refs, server, content_type,
+			        redirect_location, probe_state, probe_error, fingerprint, duplicate_of_asset_id,
+			        priority_score, priority_reason, probe_rule_version, probed_at, created_at, updated_at
+			 FROM asset_http_profiles
+			 WHERE project_id > ? OR (project_id = ? AND asset_id > ?)
+			 ORDER BY project_id ASC, asset_id ASC
+			 LIMIT ?`,
+			afterProjectID,
+			afterProjectID,
+			afterAssetID,
+			assetHTTPProfileMigrationBatchSize,
+		)
+		if err != nil {
 			return err
 		}
+		items := make([]AssetHTTPProfile, 0, assetHTTPProfileMigrationBatchSize)
+		for rows.Next() {
+			item, scanErr := scanAssetHTTPProfile(rows)
+			if scanErr != nil {
+				_ = rows.Close()
+				return scanErr
+			}
+			items = append(items, item)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if len(items) == 0 {
+			break
+		}
+		now := time.Now().UTC()
+		for _, item := range items {
+			afterProjectID = item.ProjectID
+			afterAssetID = item.AssetID
+			asset, err := db.GetAsset(ctx, item.AssetID, item.OwnerUserID)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if asset == nil || errors.Is(err, sql.ErrNoRows) {
+				item.ProbeRuleVersion = AssetHTTPProbeRuleVersion
+				item.IPVerified = true
+				if item.ProbeState == AssetHTTPProbeReady {
+					item.Fingerprint = AssetHTTPFingerprint(item)
+					item.PriorityScore, item.PriorityReason = scoreAssetHTTPProfile(item)
+				}
+				if _, err := db.ExecContext(
+					ctx,
+					`UPDATE asset_http_profiles
+					 SET fingerprint = ?,
+					     priority_score = ?,
+					     priority_reason = ?,
+					     probe_rule_version = ?,
+					     updated_at = ?
+					 WHERE project_id = ? AND asset_id = ?`,
+					item.Fingerprint,
+					item.PriorityScore,
+					item.PriorityReason,
+					AssetHTTPProbeRuleVersion,
+					now.Unix(),
+					item.ProjectID,
+					item.AssetID,
+				); err != nil {
+					return err
+				}
+				continue
+			}
+			applyHTTPProfileAssetIdentity(asset, &item)
+			reprobe := assetHTTPProfileNeedsIdentityRefresh(asset, item)
+			item.ProbeRuleVersion = AssetHTTPProbeRuleVersion
+			item.IPVerified = true
+			if reprobe {
+				item.ProbeState = AssetHTTPProbeStale
+				item.Fingerprint = ""
+				item.DuplicateOfAsset = ""
+				item.PriorityScore = 0
+				item.PriorityReason = "等待 HTTP 探测"
+			} else if item.ProbeState == AssetHTTPProbeReady {
+				item.Fingerprint = AssetHTTPFingerprint(item)
+				item.PriorityScore, item.PriorityReason = scoreAssetHTTPProfile(item)
+				if item.DuplicateOfAsset != "" {
+					item.PriorityScore -= 20
+					item.PriorityReason = appendPriorityReason(item.PriorityReason, "重复页面入口 -20")
+				}
+			}
+			if _, err := db.ExecContext(
+				ctx,
+				`UPDATE asset_http_profiles
+				 SET host = ?,
+				     ip = ?,
+				     probe_state = ?,
+				     fingerprint = ?,
+				     duplicate_of_asset_id = ?,
+				     priority_score = ?,
+				     priority_reason = ?,
+				     probe_rule_version = ?,
+				     screenshot_state = CASE
+				         WHEN ? = ? AND screenshot_state IN ('ready', 'failed') THEN 'stale'
+				         ELSE screenshot_state
+				     END,
+				     updated_at = ?
+				 WHERE project_id = ? AND asset_id = ?`,
+				item.Host,
+				item.IP,
+				item.ProbeState,
+				item.Fingerprint,
+				item.DuplicateOfAsset,
+				item.PriorityScore,
+				item.PriorityReason,
+				AssetHTTPProbeRuleVersion,
+				item.ProbeState,
+				AssetHTTPProbeStale,
+				now.Unix(),
+				item.ProjectID,
+				item.AssetID,
+			); err != nil {
+				return err
+			}
+		}
 	}
-	return nil
+	return db.setAppMetadata(ctx, assetHTTPProfileMigrationKey, AssetHTTPProbeRuleVersion)
+}
+
+func assetHTTPProfileNeedsIdentityRefresh(asset *Asset, profile AssetHTTPProfile) bool {
+	if asset == nil || profile.ProbeState != AssetHTTPProbeReady {
+		return false
+	}
+	kind := strings.ToLower(strings.TrimSpace(asset.Kind))
+	expectedHost, expectedPort := assetHTTPHostAndPort(
+		kind,
+		firstNonEmptyString(asset.NormalizedValue, asset.Value),
+	)
+	switch kind {
+	case "url", "domain", "host":
+		if expectedHost == "" ||
+			normalizeHTTPProfileHost(profile.Host) != expectedHost ||
+			strings.TrimSpace(profile.IP) == "" {
+			return true
+		}
+		return expectedPort > 0 && profile.Port != expectedPort
+	case "ip":
+		return expectedHost == "" || profile.IP != expectedHost
+	default:
+		return true
+	}
 }
 
 func (db *DB) syncHTTPProfileAssetWork(ctx context.Context) error {
@@ -841,7 +1290,11 @@ func (db *DB) syncHTTPProfileAssetWork(ctx context.Context) error {
 		return err
 	}
 	for _, project := range projects {
-		if err := db.SyncProjectAssetWork(ctx, project.projectID, project.ownerID); err != nil {
+		if _, err := db.FinalizeProjectAssetHTTPPortfolio(
+			ctx,
+			project.projectID,
+			project.ownerID,
+		); err != nil {
 			return fmt.Errorf("同步 HTTP 资产优先级失败: %w", err)
 		}
 	}
@@ -889,6 +1342,7 @@ func scanAssetHTTPProfile(scanner interface{ Scan(...interface{}) error }) (Asse
 		&item.FinalURL,
 		&item.Scheme,
 		&item.Host,
+		&item.IP,
 		&item.Port,
 		&item.StatusCode,
 		&item.Title,

@@ -107,7 +107,7 @@ func TestMainAgentPromptKeepsOneIdentityAndTwoModeBoundaries(t *testing.T) {
 		"当前运行方式：主 Agent 协调",
 		"人类操作员与 Planner/Worker 之间的接口",
 		"禁止使用本地执行能力",
-		"其他接口均可直接使用",
+		"工具边界只有观察和操舵",
 		"不得自行降级为直接执行",
 	} {
 		if !strings.Contains(mainAgentCoordinatedModeInstruction, expected) {

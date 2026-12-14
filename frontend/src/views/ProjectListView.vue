@@ -643,15 +643,11 @@ async function confirmDelete() {
 
 onMounted(() => {
   void load()
-  void loadAgentRoles()
-  void loadZhiziAvailability()
   projectRefreshTimer = window.setInterval(() => {
     if (
       document.visibilityState === 'visible' &&
       !loading.value &&
-      !showCreate.value &&
-      !showBatchCreate.value &&
-      !showBatchStart.value
+      !showCreate.value
     ) {
       void load(false, true)
     }
@@ -681,12 +677,6 @@ onUnmounted(() => {
         </div>
       </div>
       <div class="header-actions">
-        <button class="button project-header-button" type="button" @click="openBatchCreate">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <path d="M4 7h16M4 12h16M4 17h10M18 15v6M15 18h6" />
-          </svg>
-          {{ t('project.batchCreate') }}
-        </button>
         <button class="button project-header-button project-primary" type="button" @click="openCreate">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
           {{ t('project.create') }}
@@ -841,14 +831,6 @@ onUnmounted(() => {
       <span v-if="selected.length" class="selected-count">
         {{ t('common.selected', { count: selected.length }) }}
       </span>
-      <button
-        class="button compact"
-        type="button"
-        :disabled="!selected.length || batchStarting"
-        @click="openBatchStart"
-      >
-        {{ t('project.batchStart') }}
-      </button>
       <button
         class="button compact danger"
         type="button"
@@ -1089,166 +1071,6 @@ onUnmounted(() => {
           {{ editingId ? t('common.save') : t('project.create') }}
         </button>
         <button class="button" type="button" @click="closeCreate">{{ t('common.cancel') }}</button>
-      </footer>
-    </form>
-
-    <div v-if="showBatchCreate" class="modal-mask" @click="closeBatchCreate"></div>
-    <form
-      v-if="showBatchCreate"
-      class="project-modal batch-project-modal"
-      @submit.prevent="createProjectsBatch"
-    >
-      <header class="modal-header">
-        <h2>{{ t('project.batchTitle') }}</h2>
-        <button
-          class="modal-close"
-          type="button"
-          :disabled="batchCreating"
-          @click="closeBatchCreate"
-        >
-          ×
-        </button>
-      </header>
-      <div class="modal-body">
-        <label class="field">
-          <span class="field-heading">
-            <span>{{ t('project.batchAssetsLabel') }}</span>
-            <small>{{ batchAssetCount }} / {{ PROJECT_BATCH_MAX_ASSETS }}</small>
-          </span>
-          <textarea
-            v-model="batchDraft.assets"
-            class="batch-assets-input"
-            rows="14"
-            :placeholder="t('project.batchAssetsPlaceholder')"
-          ></textarea>
-        </label>
-        <p class="batch-hint">{{ t('project.batchHint') }}</p>
-      </div>
-      <footer class="modal-footer">
-        <button class="button" type="submit" :disabled="batchCreating">
-          {{ batchCreating ? t('common.loading') : t('project.batchCreateSubmit') }}
-        </button>
-        <button class="button" type="button" :disabled="batchCreating" @click="closeBatchCreate">
-          {{ t('common.cancel') }}
-        </button>
-      </footer>
-    </form>
-
-    <div v-if="showBatchStart" class="modal-mask" @click="closeBatchStart"></div>
-    <form
-      v-if="showBatchStart"
-      class="project-modal batch-start-modal"
-      @submit.prevent="startSelectedProjects"
-    >
-      <header class="modal-header">
-        <h2>{{ t('project.batchStartTitle') }}</h2>
-        <button
-          class="modal-close"
-          type="button"
-          :disabled="batchStarting"
-          @click="closeBatchStart"
-        >
-          ×
-        </button>
-      </header>
-      <div class="modal-body">
-        <p class="batch-start-summary">
-          {{ t('project.batchStartSelected', { count: selected.length }) }}
-        </p>
-        <label class="field">
-          <span>{{ t('project.batchStartInstructionLabel') }}</span>
-          <textarea
-            v-model="batchStartInstruction"
-            class="batch-start-instruction"
-            rows="8"
-          ></textarea>
-        </label>
-        <label class="field">
-          <span>{{ t('project.batchStartRoleLabel') }}</span>
-          <select
-            v-model="batchStartRoleId"
-            class="batch-start-role"
-            :disabled="batchStarting || rolesLoading"
-          >
-            <option value="">
-              {{ rolesLoading ? t('common.loading') : t('project.batchStartRolePlaceholder') }}
-            </option>
-            <option v-for="role in agentRoles" :key="role.id" :value="role.id">
-              {{ role.name }}
-            </option>
-          </select>
-        </label>
-        <div class="batch-start-run-settings">
-          <strong class="batch-start-run-title">
-            {{ t('project.batchStartRunSettings') }}
-          </strong>
-          <div class="batch-start-toggle-grid">
-            <label class="batch-start-toggle" :title="t('chat.manualApprovalHint')">
-              <input
-                v-model="batchStartHITL"
-                type="checkbox"
-                :disabled="batchStarting"
-              />
-              <span>{{ t('chat.manualApproval') }}</span>
-            </label>
-            <label class="batch-start-toggle" :title="t('chat.assetRestrictionHint')">
-              <input
-                v-model="batchStartAssetRestriction"
-                type="checkbox"
-                :disabled="batchStarting"
-              />
-              <span>{{ t('chat.assetRestriction') }}</span>
-            </label>
-            <label class="batch-start-toggle" :title="t('chat.autoContinueHint')">
-              <input
-                v-model="batchStartAutoContinue"
-                type="checkbox"
-                :disabled="batchStarting"
-              />
-              <span>{{ t('chat.autoContinue') }}</span>
-            </label>
-          </div>
-        </div>
-        <label class="field batch-start-zhizi-field">
-          <span>{{ t('project.batchStartUseZhizi') }}</span>
-          <span class="batch-start-zhizi-control">
-            <input
-              v-model="batchStartUseZhizi"
-              type="checkbox"
-              :disabled="
-                batchStarting || zhiziLoading || zhiziAvailability.available <= 0
-              "
-            />
-            <small>
-              {{
-                zhiziLoading
-                  ? t('common.loading')
-                  : zhiziAvailability.available > 0
-                    ? t('project.batchStartZhiziAvailable', {
-                        available: zhiziAvailability.available,
-                        total: zhiziAvailability.totalSlots,
-                      })
-                    : t('project.batchStartZhiziNoCapacity')
-              }}
-            </small>
-          </span>
-        </label>
-        <p v-if="!rolesLoading && !agentRoles.length" class="batch-hint">
-          {{ t('project.batchStartNoRoles') }}
-        </p>
-        <p class="batch-hint">{{ t('project.batchStartHint') }}</p>
-      </div>
-      <footer class="modal-footer">
-        <button
-          class="button"
-          type="submit"
-          :disabled="batchStarting"
-        >
-          {{ batchStarting ? t('common.loading') : t('project.batchStartSubmit') }}
-        </button>
-        <button class="button" type="button" :disabled="batchStarting" @click="closeBatchStart">
-          {{ t('common.cancel') }}
-        </button>
       </footer>
     </form>
 

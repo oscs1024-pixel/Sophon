@@ -13,6 +13,11 @@ const llmCircuitCooldown = 2 * time.Minute
 
 var errLLMGloballyUnavailable = errors.New("LLM 全局不可用")
 
+type llmCircuitState struct {
+	until  time.Time
+	reason string
+}
+
 type llmGloballyUnavailableError struct {
 	Reason string
 }
@@ -95,31 +100,48 @@ func hasLLMModelContext(message string) bool {
 }
 
 func (s *Service) checkLLMCircuit() error {
+	return s.checkLLMCircuitForRole("main")
+}
+
+func (s *Service) checkLLMCircuitForRole(role string) error {
 	if s == nil {
 		return nil
 	}
+	role = normalizeRoleModelKind(role)
 	s.llmCircuitMu.Lock()
 	defer s.llmCircuitMu.Unlock()
-	if s.llmCircuitUntil.IsZero() || time.Now().After(s.llmCircuitUntil) {
-		s.llmCircuitUntil = time.Time{}
-		s.llmCircuitReason = ""
+	state, ok := s.llmCircuits[role]
+	if !ok || state.until.IsZero() || time.Now().After(state.until) {
+		if ok {
+			delete(s.llmCircuits, role)
+		}
 		return nil
 	}
-	return &llmGloballyUnavailableError{Reason: s.llmCircuitReason}
+	return &llmGloballyUnavailableError{Reason: state.reason}
 }
 
 func (s *Service) observeLLMError(err error) error {
+	return s.observeLLMErrorForRole("main", err)
+}
+
+func (s *Service) observeLLMErrorForRole(role string, err error) error {
 	if err == nil || s == nil || !isGlobalLLMError(err) {
 		return err
 	}
+	role = normalizeRoleModelKind(role)
 	reason := redactLLMErrorReason(err)
 	var existing *llmGloballyUnavailableError
 	if errors.As(err, &existing) {
 		reason = strings.TrimSpace(existing.Error())
 	}
 	s.llmCircuitMu.Lock()
-	s.llmCircuitUntil = time.Now().Add(llmCircuitCooldown)
-	s.llmCircuitReason = reason
+	if s.llmCircuits == nil {
+		s.llmCircuits = map[string]llmCircuitState{}
+	}
+	s.llmCircuits[role] = llmCircuitState{
+		until:  time.Now().Add(llmCircuitCooldown),
+		reason: reason,
+	}
 	s.llmCircuitMu.Unlock()
 	if existing != nil {
 		return err
@@ -128,17 +150,26 @@ func (s *Service) observeLLMError(err error) error {
 }
 
 func (s *Service) markLLMHealthy() {
+	s.markLLMHealthyForRole("main")
+}
+
+func (s *Service) markLLMHealthyForRole(role string) {
 	if s == nil {
 		return
 	}
+	role = normalizeRoleModelKind(role)
 	s.llmCircuitMu.Lock()
-	s.llmCircuitUntil = time.Time{}
-	s.llmCircuitReason = ""
+	delete(s.llmCircuits, role)
 	s.llmCircuitMu.Unlock()
 }
 
 func (s *Service) resetLLMCircuit() {
-	s.markLLMHealthy()
+	if s == nil {
+		return
+	}
+	s.llmCircuitMu.Lock()
+	s.llmCircuits = nil
+	s.llmCircuitMu.Unlock()
 }
 
 // ConfirmLLMKeyHealthy 将设置页已实测成功的 Key 同步给 Agent 运行态，
@@ -147,21 +178,46 @@ func (s *Service) ConfirmLLMKeyHealthy(key string) {
 	if s == nil {
 		return
 	}
-	s.markLLMHealthy()
+	s.resetLLMCircuit()
 	s.mu.RLock()
 	pool := s.llmKeys
-	s.mu.RUnlock()
+	rolePools := make([]*llmKeyPool, 0, len(s.llmKeysByRole)+1)
 	if pool != nil {
-		pool.confirmHealthy(key)
+		rolePools = append(rolePools, pool)
+	}
+	for _, item := range s.llmKeysByRole {
+		if item != nil && item != pool {
+			rolePools = append(rolePools, item)
+		}
+	}
+	s.mu.RUnlock()
+	for _, item := range rolePools {
+		item.confirmHealthy(key)
 	}
 }
 
 func (s *Service) streamErrorRetryable(err error) bool {
+	return s.streamErrorRetryableForRole("main", err)
+}
+
+func (s *Service) streamErrorRetryableForRole(role string, err error) bool {
 	if isGlobalLLMError(err) {
-		_ = s.observeLLMError(err)
+		_ = s.observeLLMErrorForRole(role, err)
 		return false
 	}
 	return streamErrorRetryable(err)
+}
+
+func llmCircuitRoleForOrchestration(reason string) string {
+	message := strings.ToLower(strings.TrimSpace(reason))
+	switch {
+	case strings.Contains(message, "planner"):
+		return "planner"
+	case strings.Contains(message, "worker"):
+		return "worker"
+	default:
+		return "main"
+	}
 }
 
 // IsLLMStreamError 判断错误是否来自流式响应传输中断。

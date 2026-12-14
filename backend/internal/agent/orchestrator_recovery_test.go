@@ -64,7 +64,34 @@ func TestRecoverBackgroundOrchestrationsKeepsPausedState(t *testing.T) {
 	}
 }
 
-func TestOrchestrationSupervisorConvertsTransientFailureToWaitingModel(t *testing.T) {
+func TestLegacyPausedOrchestrationRecoveryClassification(t *testing.T) {
+	modelPaused := database.AgentOrchestration{
+		Status:    database.AgentOrchestrationPaused,
+		PauseKind: database.AgentOrchestrationPauseManual,
+		LastError: "Worker 模型不可用: 模型服务不可用，已暂停编排：" +
+			"status code: 503, status: 503 Service Unavailable",
+	}
+	if !orchestrationPauseRecoverable(modelPaused) {
+		t.Fatalf("历史模型 503 暂停应识别为可恢复: %+v", modelPaused)
+	}
+	userPaused := database.AgentOrchestration{
+		Status:    database.AgentOrchestrationPaused,
+		LastError: "用户暂停后台编排",
+	}
+	if orchestrationPauseRecoverable(userPaused) {
+		t.Fatalf("用户暂停不应被自动恢复: %+v", userPaused)
+	}
+	projectPaused := database.AgentOrchestration{
+		Status:    database.AgentOrchestrationPaused,
+		PauseKind: database.AgentOrchestrationPauseProject,
+		LastError: "status code: 503",
+	}
+	if orchestrationPauseRecoverable(projectPaused) {
+		t.Fatalf("项目暂停即使包含模型错误也不应自动恢复: %+v", projectPaused)
+	}
+}
+
+func TestOrchestrationSupervisorDoesNotRecoverFailedWithoutWork(t *testing.T) {
 	service := newSubAgentTestService(t)
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -80,12 +107,6 @@ func TestOrchestrationSupervisorConvertsTransientFailureToWaitingModel(t *testin
 	}); err != nil {
 		t.Fatalf("创建会话失败: %v", err)
 	}
-	if err := service.db.CreateConversation(ctx, database.Conversation{
-		ID: "conv-supervisor-stream", OwnerUserID: "user-1", ProjectID: "project-supervisor",
-		Title: "监督器流中断", CreatedAt: now, UpdatedAt: now,
-	}); err != nil {
-		t.Fatalf("创建流中断会话失败: %v", err)
-	}
 	if err := service.db.UpsertAgentOrchestration(ctx, database.AgentOrchestration{
 		ConversationID: "conv-supervisor",
 		ProjectID:      "project-supervisor",
@@ -100,46 +121,13 @@ func TestOrchestrationSupervisorConvertsTransientFailureToWaitingModel(t *testin
 	}); err != nil {
 		t.Fatalf("创建失败编排失败: %v", err)
 	}
-	if err := service.db.UpsertAgentOrchestration(ctx, database.AgentOrchestration{
-		ConversationID: "conv-supervisor-stream",
-		ProjectID:      "project-supervisor",
-		OwnerUserID:    "user-1",
-		Status:         database.AgentOrchestrationFailed,
-		PlanJSON:       `{"mode":"agent","coordinated":true}`,
-		Phase:          missionPhaseGeneral,
-		AgentMode:      agentModeDeep,
-		LastError:      "Planner 第 1 轮规划失败: failed to receive stream chunk: unexpected end of JSON input",
-		StartedAt:      now,
-		UpdatedAt:      now,
-	}); err != nil {
-		t.Fatalf("创建流中断失败编排失败: %v", err)
-	}
 	service.superviseOrchestrations(ctx)
-	records, err := service.db.ListRecoverableAgentOrchestrations(ctx)
-	if err != nil || len(records) != 2 {
-		t.Fatalf("读取监督后的编排失败: records=%+v err=%v", records, err)
+	record, err := service.db.GetAgentOrchestration(ctx, "conv-supervisor")
+	if err != nil {
+		t.Fatalf("读取编排失败: %v", err)
 	}
-	statuses := map[string]string{}
-	for _, record := range records {
-		statuses[record.ConversationID] = record.Status
-	}
-	for _, conversationID := range []string{"conv-supervisor", "conv-supervisor-stream"} {
-		if statuses[conversationID] != database.AgentOrchestrationWaitingModel {
-			t.Fatalf("临时模型失败编排应转为 waiting_model: %+v", records)
-		}
-	}
-	var auditCount int
-	if err := service.db.QueryRowContext(
-		ctx,
-		`SELECT COUNT(*) FROM audit_logs
-		 WHERE action = 'agent.orchestration.supervisor_wait'
-		   AND resource_id = ?`,
-		"project-supervisor",
-	).Scan(&auditCount); err != nil {
-		t.Fatalf("查询监督器审计失败: %v", err)
-	}
-	if auditCount != 2 {
-		t.Fatalf("监督器状态转换未写入审计: %d", auditCount)
+	if record.Status != database.AgentOrchestrationFailed {
+		t.Fatalf("没有剩余工作的失败编排不应恢复: %+v", record)
 	}
 }
 

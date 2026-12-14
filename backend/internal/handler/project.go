@@ -34,13 +34,14 @@ var attackStepSeverities = map[string]bool{
 }
 
 type ProjectHandler struct {
-	db                   *database.DB
-	manager              *task.Manager
-	storage              *storagepkg.Service
-	jobs                 conversationJobCanceller
-	assetAgentController assetAgentController
-	missionState         projectMissionStateReader
-	draftManager         VulnerabilityDraftManager
+	db                     *database.DB
+	manager                *task.Manager
+	storage                *storagepkg.Service
+	jobs                   conversationJobCanceller
+	projectAgentController projectAgentController
+	assetAgentController   assetAgentController
+	missionState           projectMissionStateReader
+	draftManager           VulnerabilityDraftManager
 }
 
 type projectMissionStateReader interface {
@@ -72,6 +73,9 @@ func NewProjectHandler(
 	}
 	if controller, ok := jobs.(assetAgentController); ok {
 		handler.assetAgentController = controller
+	}
+	if controller, ok := jobs.(projectAgentController); ok {
+		handler.projectAgentController = controller
 	}
 	if reader, ok := jobs.(projectMissionStateReader); ok {
 		handler.missionState = reader
@@ -532,6 +536,15 @@ func (h *ProjectHandler) BatchDeleteProjects(c *gin.Context) {
 		conversations, _ := h.db.ListProjectConversations(c.Request.Context(), id, user.ID)
 		for _, conversation := range conversations {
 			_, _ = cancelConversationWork(h.manager, h.jobs, conversation.ID, user.ID)
+		}
+		if err := cancelProjectAgentWork(
+			c.Request.Context(),
+			h.projectAgentController,
+			id,
+			user.ID,
+		); err != nil {
+			internalError(c, "batch_project_agent_stop_failed", "停止项目后台任务失败，已取消批量删除")
+			return
 		}
 		if err := h.db.DeleteProject(c.Request.Context(), id, user.ID); err != nil {
 			if database.NoRows(err) {
@@ -999,21 +1012,11 @@ func (h *ProjectHandler) ImportAttackSteps(c *gin.Context) {
 		badRequest(c, "graph_nothing_to_import", "没有可导入的攻击步骤")
 		return
 	}
-	statusMap := map[string]string{
-		"todo":   "open",
-		"doing":  "running",
-		"done":   "done",
-		"failed": "blocked",
-	}
 	now := time.Now().UTC()
 	previousID := ""
 	nodes := make([]database.GraphNode, 0, len(steps))
 	edges := make([]database.GraphEdge, 0, len(steps)-1)
 	for _, step := range steps {
-		status := statusMap[step.Status]
-		if status == "" {
-			status = "open"
-		}
 		detail := strings.Join([]string{
 			strings.TrimSpace(step.Description),
 			strings.TrimSpace(step.Technique),
@@ -1022,10 +1025,10 @@ func (h *ProjectHandler) ImportAttackSteps(c *gin.Context) {
 		node := database.GraphNode{
 			ID:        randomID(),
 			ProjectID: project.ID,
-			Kind:      "intent",
+			Kind:      "hint",
 			Title:     truncateRunes(step.Name, 200),
 			Detail:    truncateRunes(strings.TrimSpace(detail), 4000),
-			Status:    status,
+			Status:    "active",
 			Source:    "step-import",
 			CreatedAt: now,
 			UpdatedAt: now,

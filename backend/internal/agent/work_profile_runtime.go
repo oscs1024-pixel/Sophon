@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"sophon/internal/config"
 	"sophon/internal/database"
 	"sophon/internal/execctx"
 	"sophon/internal/redact"
@@ -41,10 +42,46 @@ func missionUsesProjectArtifactWork(execution missionExecution) bool {
 }
 
 func (s *Service) workProfileRegistry() *workprofile.Registry {
-	if s != nil && s.profiles != nil {
-		return s.profiles
+	if s == nil {
+		return nil
 	}
-	return nil
+	s.mu.RLock()
+	registry := s.profiles
+	s.mu.RUnlock()
+	return registry
+}
+
+func workProfileBudgetOverrides(
+	values map[string]config.WorkProfileBudgetConfig,
+) map[string]workprofile.BudgetOverride {
+	if len(values) == 0 {
+		return nil
+	}
+	result := make(map[string]workprofile.BudgetOverride, len(values))
+	for id, value := range values {
+		result[id] = workprofile.BudgetOverride{
+			Minutes:          value.Minutes,
+			Hypotheses:       value.Hypotheses,
+			ActiveHypotheses: value.ActiveHypotheses,
+			WorkerMinutes:    value.WorkerMinutes,
+			WorkerToolCalls:  value.WorkerToolCalls,
+		}
+	}
+	return result
+}
+
+func (s *Service) WorkProfileBudgets() map[string]workprofile.Budget {
+	registry := s.workProfileRegistry()
+	result := make(map[string]workprofile.Budget)
+	if registry == nil {
+		return result
+	}
+	for _, id := range workprofile.ConfigurableProfileIDs() {
+		if definition, ok := registry.Get(id); ok {
+			result[id] = definition.Budget
+		}
+	}
+	return result
 }
 
 func (s *Service) contextWithResolvedWorkProfile(ctx context.Context) context.Context {

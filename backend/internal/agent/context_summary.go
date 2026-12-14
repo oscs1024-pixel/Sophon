@@ -147,18 +147,15 @@ func (s *Service) generateHistorySummary(ctx context.Context, folded string) (st
 	return text, err
 }
 
-// callStructuredSummary 调用摘要模型并返回用量；先剥离工具，避免摘要阶段触发工具调用。
+// callStructuredSummary 调用未绑定工具的摘要模型并返回用量。
 func (s *Service) callStructuredSummary(
 	ctx context.Context,
 	folded string,
 	transcriptPath string,
 ) (string, int, int, int, bool, error) {
-	if s.model == nil || strings.TrimSpace(folded) == "" {
+	chatModel := s.dynamicModelForRole("main")
+	if s.modelForRole("main") == nil || strings.TrimSpace(folded) == "" {
 		return "", 0, 0, 0, true, fmt.Errorf("摘要模型不可用")
-	}
-	chatModel := s.model
-	if withoutTools, err := chatModel.WithTools(nil); err == nil && withoutTools != nil {
-		chatModel = withoutTools
 	}
 	summaryCtx, cancel := context.WithTimeout(ctx, summaryTimeout)
 	defer cancel()
@@ -228,7 +225,7 @@ func (s *Service) summarizeText(
 		return summaryCallResult{
 			Text:      truncateMessageContent(folded, outputRunes),
 			Estimated: true,
-			Model:     s.configSnapshot().LLMModel,
+			Model:     s.modelNameForRole("main"),
 			LatencyMs: latency,
 		}
 	}
@@ -247,7 +244,7 @@ func (s *Service) summarizeText(
 		CompletionTokens: completionTokens,
 		TotalTokens:      total,
 		Estimated:        estimated,
-		Model:            s.configSnapshot().LLMModel,
+		Model:            s.modelNameForRole("main"),
 		LatencyMs:        latency,
 	}
 }

@@ -34,8 +34,12 @@ const (
 	SystemDeepPathWorkerID   = "system-deep-path-worker"
 	SystemDeepPathWorkerName = "Deep Path 执行 Agent"
 
+	SystemAssetGuardID   = "system-asset-guard"
+	SystemAssetGuardName = "资产守护"
+
 	legacyDeepPathSubAgentID = "system-deep-path-subagent"
 	legacyReportAgentID      = "system-report-agent"
+	legacyIntentGuardAgentID = "system-intent-guard"
 )
 
 type systemAgentDefinition struct {
@@ -77,6 +81,10 @@ func systemAgentDefinitions() []systemAgentDefinition {
 		{
 			ID:   SystemDeepPathWorkerID,
 			Name: SystemDeepPathWorkerName,
+		},
+		{
+			ID:   SystemAssetGuardID,
+			Name: SystemAssetGuardName,
 		},
 	}
 }
@@ -142,7 +150,11 @@ func EnsureSystemAgentRoles(ctx context.Context, db *database.DB, rolesDir ...st
 			return err
 		}
 	}
-	for _, legacyID := range []string{legacyDeepPathSubAgentID, legacyReportAgentID} {
+	for _, legacyID := range []string{
+		legacyDeepPathSubAgentID,
+		legacyReportAgentID,
+		legacyIntentGuardAgentID,
+	} {
 		legacy, err := db.GetAgentRoleIncludingDeleted(ctx, legacyID)
 		if err == nil && legacy != nil && !legacy.Deleted {
 			if err := db.DeleteAgentRole(ctx, legacyID); err != nil {

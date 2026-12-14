@@ -51,7 +51,7 @@ func TestProjectUpdateIntentTool(t *testing.T) {
 	}
 }
 
-func TestHighPriorityIntentSwitchesAssetFocus(t *testing.T) {
+func TestHighPriorityIntentDoesNotSwitchAssetFocus(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
 	now := time.Now().UTC()
 	if err := service.db.CreateAsset(ctx, database.Asset{
@@ -76,9 +76,11 @@ func TestHighPriorityIntentSwitchesAssetFocus(t *testing.T) {
 		"user-1",
 		"asset-preferred-intent",
 	)
-	if err != nil || work == nil || work.WorkState != database.AssetWorkActive ||
-		work.LeaseConversationID != "conv-tools" {
-		t.Fatalf("高优先级意图应立即切换资产焦点: %+v err=%v", work, err)
+	if err != nil {
+		t.Fatalf("读取资产焦点失败: %v", err)
+	}
+	if work != nil && work.WorkState == database.AssetWorkActive {
+		t.Fatalf("高优先级意图不应自动切换资产焦点: %+v", work)
 	}
 }
 
@@ -284,6 +286,9 @@ func TestProjectUpdateFindingTool(t *testing.T) {
 
 func TestProjectUpdateConfirmedFindingEnqueuesPlannerTrigger(t *testing.T) {
 	service, ctx := openProjectToolService(t, true)
+	service.orchestrations = map[string]*backgroundOrchestration{
+		"conv-tools": newBackgroundOrchestration(func() {}),
+	}
 	if _, err := invokeProjectTool(t, service, ctx, "project_report_finding", standardFindingArgs(map[string]interface{}{
 		"title": "SQL 注入", "severity": "high",
 		"target": "https://a.com/login?id=1",

@@ -115,6 +115,27 @@ func TestSubagentToolDecisionEnforcesModes(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "只读允许不落库的情报查询",
+			mode: subagentModeReadOnly,
+			tool: intelSearchToolName,
+			args: map[string]interface{}{"query": `domain="example.com"`, "save_assets": false},
+			want: true,
+		},
+		{
+			name: "只读拒绝情报结果写入资产",
+			mode: subagentModeReadOnly,
+			tool: intelSearchToolName,
+			args: map[string]interface{}{"query": `domain="example.com"`, "save_assets": true},
+			want: false,
+		},
+		{
+			name: "可写允许情报结果写入资产",
+			mode: subagentModeReadWrite,
+			tool: intelSearchToolName,
+			args: map[string]interface{}{"query": `domain="example.com"`, "save_assets": true},
+			want: true,
+		},
+		{
 			name: "可写允许检查工具环境",
 			mode: subagentModeReadWrite,
 			tool: "tool_probe",

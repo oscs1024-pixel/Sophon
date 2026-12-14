@@ -27,28 +27,20 @@ func (scheduler *schedulingLayer) ClaimAssetFocus(
 	leaseOwner string,
 	excluded []string,
 	ttl time.Duration,
+	maxActiveAssets int,
 ) (*database.ProjectAssetWork, error) {
 	if scheduler == nil || scheduler.service == nil || scheduler.service.db == nil {
 		return nil, nil
 	}
-	if len(excluded) > 0 {
-		return scheduler.service.db.ClaimNextProjectAssetWorkExcluding(
-			ctx,
-			projectID,
-			ownerUserID,
-			conversationID,
-			leaseOwner,
-			ttl,
-			excluded,
-		)
-	}
-	return scheduler.service.db.ClaimNextProjectAssetWork(
+	return scheduler.service.db.ClaimNextProjectAssetWorkForConversationWindow(
 		ctx,
 		projectID,
 		ownerUserID,
 		conversationID,
 		leaseOwner,
 		ttl,
+		maxActiveAssets,
+		excluded,
 	)
 }
 

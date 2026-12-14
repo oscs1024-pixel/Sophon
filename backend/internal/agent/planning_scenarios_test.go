@@ -119,12 +119,41 @@ func TestPlanningScenarioDNegativeConclusionNoRepeat(t *testing.T) {
 	assertScenarioHypothesisCount(t, service, ctx, assetID, 1)
 }
 
-func TestPlanningScenarioEFactDependency(t *testing.T) {
+func TestPlanningScenarioEWebSingleStepUsesProducedFact(t *testing.T) {
 	service, ctx, assetID := newPlanningScenario(t, "scenario-e", "https://scenario-e.example/")
-	decision := planning.PlanningDecision{
+	submit := func(owner string, decision planning.PlanningDecision) *planning.PlanningRegistrationResult {
+		t.Helper()
+		scope := database.PlanningAssetScope(assetID)
+		lease, err := service.db.AcquirePlanningLease(
+			ctx,
+			"project-tools",
+			scope,
+			owner,
+			time.Minute,
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			if err := service.db.ReleasePlanningLease(ctx, *lease); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		return submitPlanningScenarioWithControl(t, service, ctx, planning.DecisionRequest{
+			UserID: "user-1", ConversationID: "conv-tools",
+			Scope: planning.Scope{
+				Kind: planning.ScopeAsset, ProjectID: "project-tools", AssetID: assetID,
+			},
+			Decision: decision,
+			Control: planning.RegistryControl{
+				LeaseOwner: owner, ScopeKey: scope, ExpectedVersion: lease.Version,
+			},
+		})
+	}
+	firstDecision := planning.PlanningDecision{
 		SchemaVersion: planning.CurrentSchemaVersion,
 		Disposition:   planning.DispositionDeepen,
-		Reasoning:     "second step depends on first step output",
+		Reasoning:     "dispatch only the current mapping step",
 		CandidateDirections: []planning.CandidateDirection{
 			{
 				LocalKey:         "first",
@@ -136,40 +165,65 @@ func TestPlanningScenarioEFactDependency(t *testing.T) {
 				StopCondition:    "no route is reachable",
 				Priority:         90,
 			},
+		},
+	}
+	first := submit("planner-scenario-e-first", firstDecision)
+	if len(first.DirectionResults) != 1 ||
+		first.DirectionResults[0].Status != planning.RegistrationAccepted {
+		t.Fatalf("场景 E 首步注册失败: %+v", first)
+	}
+
+	now := time.Now().UTC()
+	fact, err := service.db.UpsertProjectFact(ctx, database.ProjectFact{
+		ID: "fact-scenario-e-routes", ProjectID: "project-tools", AssetID: assetID,
+		FactType: "path_baseline", Key: "business/route/inventory",
+		Summary: "management routes discovered", Body: "route inventory from bundle",
+		Evidence: "bundle and anonymous responses", Confidence: 95,
+		CreatedAt: now, UpdatedAt: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondDecision := planning.PlanningDecision{
+		SchemaVersion: planning.CurrentSchemaVersion,
+		Disposition:   planning.DispositionDeepen,
+		Reasoning:     "the next step consumes the mapping Fact",
+		CandidateDirections: []planning.CandidateDirection{
 			{
 				LocalKey:         "second",
 				AssetID:          assetID,
 				Objective:        "verify route authorization",
-				WhyNow:           "the route inventory is required first",
+				WhyNow:           "the route inventory is now confirmed",
 				ExpectedEvidence: []string{"authorization result"},
 				SuccessCondition: "an unauthorized route is confirmed",
 				StopCondition:    "all routes require authentication",
-				Prerequisites: []planning.Prerequisite{
-					{Kind: planning.PrerequisiteDirection, Ref: "first"},
+				EvidenceRefs: []planning.Reference{
+					{Type: planning.ReferenceFact, ID: fact.ID},
 				},
 				Priority: 80,
 			},
 		},
 	}
-	result := submitPlanningScenario(t, service, ctx, assetID, "planner-scenario-e", decision)
-	if len(result.DirectionResults) != 2 {
-		t.Fatalf("场景 E 注册结果错误: %+v", result)
+	second := submit("planner-scenario-e-second", secondDecision)
+	if len(second.DirectionResults) != 1 ||
+		second.DirectionResults[0].Status != planning.RegistrationAccepted {
+		t.Fatalf("场景 E 第二步注册失败: %+v", second)
 	}
 	items, err := service.db.ListProjectTestResultsByAsset(ctx, "project-tools", assetID, 10)
 	if err != nil || len(items) != 2 {
 		t.Fatalf("场景 E Hypothesis 数量错误: %+v err=%v", items, err)
 	}
-	blocked := 0
+	foundSecond := false
 	for _, item := range items {
 		if item.Dimension == "verify route authorization" {
-			if item.Status != "blocked" || len(item.Requires) != 1 {
-				t.Fatalf("依赖未生成的第二步应 blocked: %+v", item)
+			if item.Status != "untested" || len(item.Requires) != 0 {
+				t.Fatalf("第二步应直接消费 Fact，而不是预注册任务依赖: %+v", item)
 			}
-			blocked++
+			foundSecond = true
 		}
 	}
-	if blocked != 1 {
-		t.Fatalf("场景 E 未保留 blocked 依赖任务: %+v", items)
+	if !foundSecond {
+		t.Fatalf("场景 E 缺少第二步 Hypothesis: %+v", items)
 	}
 }
 
@@ -183,6 +237,7 @@ func TestPlanningScenarioFBudgetWait(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
+	markProjectAssetsHTTPReadyForTest(t, service.db, "project-tools", "user-1")
 	if err := service.db.SyncProjectAssetWork(ctx, "project-tools", "user-1"); err != nil {
 		t.Fatal(err)
 	}

@@ -105,9 +105,14 @@ func (db *DB) ProjectCoverage(
 	if err != nil {
 		return nil, err
 	}
+	profiles, err := db.listProjectHTTPProfileMap(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
 	eligibleAssets := make(map[string]bool, len(assets))
 	for _, asset := range assets {
-		if assetTestingEligible(project.Scope, asset) {
+		if assetTestingEligible(project.Scope, asset) &&
+			profiles[asset.ID].DuplicateOfAsset == "" {
 			eligibleAssets[asset.ID] = true
 		}
 	}

@@ -1,6 +1,8 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -119,9 +121,133 @@ func TestNormalizeSubagentBudgets(t *testing.T) {
 	}
 }
 
+func TestNormalizeActiveAssetWindow(t *testing.T) {
+	cases := []struct {
+		input int
+		want  int
+	}{
+		{-1, 0},
+		{0, 0},
+		{1, 1},
+		{2, 2},
+		{3, 3},
+		{maxConfigValueLimit + 1, maxConfigValueLimit},
+	}
+	for _, item := range cases {
+		if got := normalizeActiveAssetWindow(item.input); got != item.want {
+			t.Fatalf("normalizeActiveAssetWindow(%d) = %d, want %d", item.input, got, item.want)
+		}
+	}
+}
+
+func TestLoadWorkProfileBudgets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte(`
+agent:
+  work_profile_budgets:
+    web_pentest:
+      minutes: 180
+      hypotheses: 40
+      active_hypotheses: 8
+      worker_minutes: 0
+      worker_tool_calls: 0
+    source_audit:
+      minutes: 0
+      hypotheses: 0
+      active_hypotheses: 6
+      worker_minutes: 240
+      worker_tool_calls: 900
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SOPHON_CONFIG", path)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	web := cfg.WorkProfileBudgets["web_pentest"]
+	if web.Minutes == nil || *web.Minutes != 180 ||
+		web.Hypotheses == nil || *web.Hypotheses != 40 ||
+		web.ActiveHypotheses == nil || *web.ActiveHypotheses != 8 {
+		t.Fatalf("Web 场景预算解析错误: %+v", web)
+	}
+	source := cfg.WorkProfileBudgets["source_audit"]
+	if source.WorkerMinutes == nil || *source.WorkerMinutes != 240 ||
+		source.WorkerToolCalls == nil || *source.WorkerToolCalls != 900 {
+		t.Fatalf("源码审计场景预算解析错误: %+v", source)
+	}
+}
+
 func TestDefaultStorageIncludesToolJobs(t *testing.T) {
 	category, ok := defaultStorageConfig().Categories["tool_jobs"]
 	if !ok || !category.Enabled || category.RetentionDays <= 0 {
 		t.Fatalf("tool_jobs 存储清理默认配置缺失: %+v", category)
+	}
+}
+
+func TestRoleModelConfigurationFallbackAndEnvironmentOverride(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte(`
+agent:
+  llm:
+    model: base-model
+    main_model: main-file
+    planner_model: planner-file
+    worker_model: worker-file
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SOPHON_CONFIG", path)
+	t.Setenv("SOPHON_LLM_MODEL", "")
+	t.Setenv("SOPHON_LLM_MAIN_MODEL", "")
+	t.Setenv("SOPHON_LLM_PLANNER_MODEL", "")
+	t.Setenv("SOPHON_LLM_WORKER_MODEL", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MainModel != "main-file" ||
+		cfg.PlannerModel != "planner-file" ||
+		cfg.WorkerModel != "worker-file" {
+		t.Fatalf("分角色模型文件配置错误: %+v", cfg)
+	}
+
+	t.Setenv("SOPHON_LLM_MAIN_MODEL", "main-env")
+	t.Setenv("SOPHON_LLM_PLANNER_MODEL", "planner-env")
+	t.Setenv("SOPHON_LLM_WORKER_MODEL", "worker-env")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MainModel != "main-env" ||
+		cfg.PlannerModel != "planner-env" ||
+		cfg.WorkerModel != "worker-env" {
+		t.Fatalf("分角色模型环境变量覆盖错误: %+v", cfg)
+	}
+}
+
+func TestRoleModelConfigurationFallsBackToDefaultModel(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yml")
+	if err := os.WriteFile(path, []byte(`
+agent:
+  llm:
+    model: shared-model
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SOPHON_CONFIG", path)
+	t.Setenv("SOPHON_LLM_MODEL", "")
+	t.Setenv("SOPHON_LLM_MAIN_MODEL", "")
+	t.Setenv("SOPHON_LLM_PLANNER_MODEL", "")
+	t.Setenv("SOPHON_LLM_WORKER_MODEL", "")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LLMModel != "shared-model" ||
+		cfg.MainModel != "" ||
+		cfg.PlannerModel != "" ||
+		cfg.WorkerModel != "" {
+		t.Fatalf("未显式配置角色模型时应保留空覆盖值: %+v", cfg)
 	}
 }

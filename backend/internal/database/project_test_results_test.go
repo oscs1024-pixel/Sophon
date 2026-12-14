@@ -238,6 +238,7 @@ func TestAdoptProjectAssetWorkLeaseForRecoveredConversation(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建资产失败: %v", err)
 	}
+	markProjectAssetsHTTPReady(t, db, "project-adopt-asset-lease", "user-1")
 	claimed, err := db.ClaimNextProjectAssetWork(
 		ctx,
 		"project-adopt-asset-lease",
@@ -978,6 +979,7 @@ func TestSwitchProjectAssetFocusAndResumePriorityPausedHypothesis(t *testing.T) 
 			t.Fatalf("创建资产失败: %v", err)
 		}
 	}
+	markProjectAssetsHTTPReady(t, db, "project-priority-switch", "user-1")
 	if err := db.SyncProjectAssetWork(ctx, "project-priority-switch", "user-1"); err != nil {
 		t.Fatalf("同步资产队列失败: %v", err)
 	}
@@ -1536,5 +1538,74 @@ func TestReleaseProjectHypothesisDependenciesRechecksFactInTransaction(t *testin
 		current.Status != "blocked" ||
 		current.ExecutionState != ProjectExecutionBlocked {
 		t.Fatalf("失效 Fact 后任务应保持 blocked: %+v err=%v", current, err)
+	}
+}
+
+func TestRunnableHypothesisCountExcludesPausedDebt(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "runnable-hypothesis-count.db"))
+	if err != nil {
+		t.Fatalf("打开数据库失败: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := db.CreateProject(ctx, Project{
+		ID: "project-runnable-count", OwnerUserID: "user-1", Name: "活动计数",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建项目失败: %v", err)
+	}
+	if err := db.CreateAsset(ctx, Asset{
+		ID: "asset-runnable-count", ProjectID: "project-runnable-count",
+		OwnerUserID: "user-1", Name: "目标", Kind: "url",
+		Value: "https://runnable.example", Status: "active",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建资产失败: %v", err)
+	}
+	for _, item := range []ProjectTestResult{
+		{
+			ID: "hypothesis-paused", ProjectID: "project-runnable-count",
+			AssetID: "asset-runnable-count", Dimension: "暂停债务",
+			Technique: "http", Status: ProjectExecutionPaused,
+			ExecutionState: ProjectExecutionPaused, OriginConversationID: "conv-runnable",
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "hypothesis-untested", ProjectID: "project-runnable-count",
+			AssetID: "asset-runnable-count", Dimension: "待执行",
+			Technique: "http", Status: "untested",
+			ExecutionState: ProjectExecutionOpen, OriginConversationID: "conv-runnable",
+			CreatedAt: now.Add(time.Second), UpdatedAt: now.Add(time.Second),
+		},
+		{
+			ID: "hypothesis-running", ProjectID: "project-runnable-count",
+			AssetID: "asset-runnable-count", Dimension: "运行中",
+			Technique: "http", Status: "running",
+			ExecutionState: ProjectExecutionRunning, OriginConversationID: "conv-runnable",
+			CreatedAt: now.Add(2 * time.Second), UpdatedAt: now.Add(2 * time.Second),
+		},
+	} {
+		if _, err := db.UpsertProjectTestResult(ctx, item); err != nil {
+			t.Fatalf("创建 hypothesis 失败: %v", err)
+		}
+	}
+	active, err := db.CountActiveProjectHypothesesForConversationAsset(
+		ctx,
+		"project-runnable-count",
+		"conv-runnable",
+		"asset-runnable-count",
+	)
+	if err != nil || active != 3 {
+		t.Fatalf("活动债务计数错误: active=%d err=%v", active, err)
+	}
+	runnable, err := db.CountRunnableProjectHypothesesForConversationAsset(
+		ctx,
+		"project-runnable-count",
+		"conv-runnable",
+		"asset-runnable-count",
+	)
+	if err != nil || runnable != 2 {
+		t.Fatalf("可运行任务计数错误: runnable=%d err=%v", runnable, err)
 	}
 }

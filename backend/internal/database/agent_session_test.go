@@ -159,6 +159,141 @@ func TestAgentSessionsSeparateRolesAndPageHistory(t *testing.T) {
 		items[0].SessionID != workerID || items[0].Sequence <= 0 {
 		t.Fatalf("Worker Session 历史错误: items=%+v total=%d hasMore=%v", items, total, hasMore)
 	}
+	latest, err := db.LatestAgentSessionDetailSequence(ctx, "conv-session")
+	if err != nil {
+		t.Fatalf("读取最新 Agent 事件游标失败: %v", err)
+	}
+	if latest != items[0].Sequence {
+		t.Fatalf("最新 Agent 事件游标错误: latest=%d worker=%d", latest, items[0].Sequence)
+	}
+}
+
+func TestEnsureCoreAgentSessionsIncludesGuardianLanes(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "agent-guard-sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := db.CreateProject(ctx, Project{
+		ID: "project-guard-sessions", OwnerUserID: "user-1", Name: "守卫会话",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, conversation := range []Conversation{
+		{
+			ID: "conv-guard-coordinated", OwnerUserID: "user-1",
+			ProjectID: "project-guard-sessions", ExecutionLane: ConversationLaneCoordinated,
+			Title: "协调会话", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "conv-guard-fast", OwnerUserID: "user-1",
+			ProjectID: "project-guard-sessions", ExecutionLane: ConversationLaneFast,
+			Title: "Fast 会话", CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := db.CreateConversation(ctx, conversation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sessions, err := db.ListAgentSessions(ctx, "conv-guard-coordinated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byAgentID := map[string]AgentSession{}
+	for _, session := range sessions {
+		byAgentID[session.AgentID] = session
+	}
+	mainSessionID := AgentSessionID("conv-guard-coordinated", AgentRoleMain, "", "")
+	for agentID, title := range map[string]string{
+		assetGuardSessionAgentID: "资产守卫",
+	} {
+		session, ok := byAgentID[agentID]
+		if !ok || session.Role != AgentRoleSystem || session.Title != title ||
+			session.Status != "idle" || session.ParentSessionID != mainSessionID {
+			t.Fatalf("守卫会话不完整: agent=%s session=%+v", agentID, session)
+		}
+	}
+	fastSessions, err := db.ListAgentSessions(ctx, "conv-guard-fast")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fastSessions) != 1 || fastSessions[0].Role != AgentRoleMain {
+		t.Fatalf("Fast 模式不应创建守卫或 Planner 会话: %+v", fastSessions)
+	}
+}
+
+func TestReconcileWorkerAgentSessionTerminalStatuses(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "agent-terminal-sessions.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := db.CreateProject(ctx, Project{
+		ID: "project-terminal-sessions", OwnerUserID: "user-1", Name: "终态会话",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateConversation(ctx, Conversation{
+		ID: "conv-terminal-sessions", OwnerUserID: "user-1",
+		ProjectID: "project-terminal-sessions", Title: "终态会话",
+		CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for hypothesisID, status := range map[string]string{
+		"hypothesis-terminal-clean": "tested_clean",
+		"hypothesis-terminal-stop":  "stopped",
+	} {
+		if _, err := db.UpsertProjectTestResult(ctx, ProjectTestResult{
+			ID: hypothesisID, ProjectID: "project-terminal-sessions",
+			Dimension: hypothesisID, Technique: "http", Status: status,
+			CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.upsertAgentSession(ctx, AgentSession{
+			ID: AgentSessionID(
+				"conv-terminal-sessions",
+				AgentRoleWorker,
+				"",
+				hypothesisID,
+			),
+			ConversationID: "conv-terminal-sessions",
+			Role:           AgentRoleWorker,
+			Title:          hypothesisID,
+			Status:         "failed",
+			HypothesisID:   hypothesisID,
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	affected, err := db.ReconcileWorkerAgentSessionTerminalStatuses(ctx)
+	if err != nil || affected != 1 {
+		t.Fatalf("Worker Session 终态修复失败: affected=%d err=%v", affected, err)
+	}
+	for hypothesisID, want := range map[string]string{
+		"hypothesis-terminal-clean": "completed",
+		"hypothesis-terminal-stop":  "failed",
+	} {
+		var status string
+		if err := db.QueryRow(
+			`SELECT status FROM agent_sessions WHERE hypothesis_id = ?`,
+			hypothesisID,
+		).Scan(&status); err != nil {
+			t.Fatal(err)
+		}
+		if status != want {
+			t.Fatalf("Worker Session 状态错误: hypothesis=%s got=%s want=%s", hypothesisID, status, want)
+		}
+	}
 }
 
 func TestAgentSessionDetailsBackfillStoppedWorkerReason(t *testing.T) {
@@ -232,6 +367,19 @@ func TestAgentSessionDetailsBackfillStoppedWorkerReason(t *testing.T) {
 	if reason, _ := items[0].Data["stopReason"].(string); reason != "planner_stopped" {
 		t.Fatalf("停止原因未回填: %+v", items[0].Data)
 	}
+	sessions, err := db.ListAgentSessions(ctx, conversationID)
+	if err != nil {
+		t.Fatalf("读取 Agent Session 失败: %v", err)
+	}
+	for _, session := range sessions {
+		if session.Role == AgentRoleWorker && session.HypothesisID == hypothesisID {
+			if session.Status != "stopped" {
+				t.Fatalf("Worker 停止事件不应被覆盖为 failed: %+v", session)
+			}
+			return
+		}
+	}
+	t.Fatalf("未找到停止的 Worker Session")
 }
 
 func TestPauseProjectAgentSessionsSettlesActiveRoles(t *testing.T) {

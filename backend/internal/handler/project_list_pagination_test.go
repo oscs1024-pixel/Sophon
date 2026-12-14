@@ -17,9 +17,10 @@ import (
 )
 
 type recordingProjectAgentController struct {
-	pauseCalls  int
-	resumeCalls int
-	pauseErr    error
+	pauseCalls           int
+	resumeCalls          int
+	triageCancelledCalls int
+	pauseErr             error
 }
 
 func (r *recordingProjectAgentController) PauseProject(
@@ -35,6 +36,11 @@ func (r *recordingProjectAgentController) PauseProject(
 func (r *recordingProjectAgentController) ResumeProject(context.Context, string, string) (int, error) {
 	r.resumeCalls++
 	return 1, nil
+}
+
+func (r *recordingProjectAgentController) CancelAssetHTTPTriage(string) bool {
+	r.triageCancelledCalls++
+	return true
 }
 
 type recordingProjectCampaignController struct {

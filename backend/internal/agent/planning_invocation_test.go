@@ -3,7 +3,41 @@ package agent
 import (
 	"strings"
 	"testing"
+
+	"sophon/internal/database"
 )
+
+func TestResolvePlanningInvocationUsesStrategicForMappingFacts(t *testing.T) {
+	invocation := resolvePlanningInvocation(
+		false,
+		nil,
+		[]database.MissionEvent{{Kind: planningStrategicRequiredEvent}},
+		1,
+	)
+	if invocation.Kind != planningInvocationStrategic ||
+		!strings.Contains(invocation.Reason, planningStrategicRequiredEvent) {
+		t.Fatalf("测绘 Facts 必须触发 strategic 规划: %+v", invocation)
+	}
+}
+
+func TestIsMappingHypothesis(t *testing.T) {
+	cases := []database.ProjectTestResult{
+		{Technique: "mapping"},
+		{AnalysisPhase: "mapping"},
+		{CoverageSpec: `{"test_dimension":"mapping"}`},
+	}
+	for _, item := range cases {
+		if !isMappingHypothesis(item) {
+			t.Fatalf("应识别为测绘类 Hypothesis: %+v", item)
+		}
+	}
+	if isMappingHypothesis(database.ProjectTestResult{
+		Technique:    "authz/unauth",
+		CoverageSpec: `{"test_dimension":"authz"}`,
+	}) {
+		t.Fatal("普通验证 Hypothesis 不应被识别为测绘类")
+	}
+}
 
 func TestRenderUntrustedPlannerDataEscapesAndFencesMissionPayload(t *testing.T) {
 	output := renderUntrustedPlannerData(

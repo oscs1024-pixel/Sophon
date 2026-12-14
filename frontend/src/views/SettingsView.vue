@@ -34,6 +34,7 @@ interface SettingsValues {
     maxToolCalls: number
     subagentMaxToolCalls: number
     maxHypotheses: number
+    workProfileBudgets?: WorkProfileBudgets
   }
   hitl: {
     enabled: boolean
@@ -53,6 +54,72 @@ interface SettingsValues {
     username: string
     password: string
     noProxy: string
+  }
+}
+
+interface WorkProfileBudget {
+  minutes: number
+  hypotheses: number
+  activeHypotheses: number
+  workerMinutes: number
+  workerToolCalls: number
+}
+
+type WorkProfileBudgets = Record<string, WorkProfileBudget>
+
+const workProfileDefinitions = [
+  { id: 'web_pentest', labelKey: 'settings.workProfileWeb' },
+  { id: 'source_audit', labelKey: 'settings.workProfileSource' },
+  { id: 'binary_static', labelKey: 'settings.workProfileBinaryStatic' },
+  { id: 'binary_dynamic', labelKey: 'settings.workProfileBinaryDynamic' },
+  { id: 'project_correlation', labelKey: 'settings.workProfileProject' },
+] as const
+
+const workProfileBudgetFields = [
+  { key: 'minutes', labelKey: 'settings.workProfileMinutes' },
+  { key: 'hypotheses', labelKey: 'settings.workProfileHypotheses' },
+  { key: 'activeHypotheses', labelKey: 'settings.workProfileActiveHypotheses' },
+  { key: 'workerMinutes', labelKey: 'settings.workProfileWorkerMinutes' },
+  { key: 'workerToolCalls', labelKey: 'settings.workProfileWorkerToolCalls' },
+] as const
+
+function defaultWorkProfileBudgets(): WorkProfileBudgets {
+  return {
+    web_pentest: {
+      minutes: 120,
+      hypotheses: 30,
+      activeHypotheses: 10,
+      workerMinutes: 0,
+      workerToolCalls: 0,
+    },
+    source_audit: {
+      minutes: 0,
+      hypotheses: 0,
+      activeHypotheses: 10,
+      workerMinutes: 120,
+      workerToolCalls: 600,
+    },
+    binary_static: {
+      minutes: 0,
+      hypotheses: 0,
+      activeHypotheses: 10,
+      workerMinutes: 90,
+      workerToolCalls: 400,
+    },
+    binary_dynamic: {
+      minutes: 0,
+      hypotheses: 0,
+      activeHypotheses: 4,
+      workerMinutes: 30,
+      workerToolCalls: 200,
+    },
+    project_correlation: {
+      minutes: 0,
+      hypotheses: 0,
+      activeHypotheses: 10,
+      workerMinutes: 60,
+      workerToolCalls: 300,
+    },
   }
 }
 
@@ -198,6 +265,7 @@ const form = reactive({
   maxToolCalls: 0,
   subagentMaxToolCalls: 80,
   maxHypotheses: 200,
+  workProfileBudgets: defaultWorkProfileBudgets(),
   hitlEnabled: false,
   hitlTools: '',
   hitlTimeout: 300,
@@ -370,6 +438,14 @@ async function load() {
     form.maxToolCalls = values.agent.maxToolCalls ?? 0
     form.subagentMaxToolCalls = values.agent.subagentMaxToolCalls ?? 80
     form.maxHypotheses = values.agent.maxHypotheses
+    const loadedBudgets = defaultWorkProfileBudgets()
+    for (const definition of workProfileDefinitions) {
+      const budget = values.agent.workProfileBudgets?.[definition.id]
+      if (budget) {
+        loadedBudgets[definition.id] = { ...budget }
+      }
+    }
+    form.workProfileBudgets = loadedBudgets
     form.hitlEnabled = values.hitl.enabled
     form.hitlTools = (values.hitl.tools ?? []).join(', ')
     form.hitlTimeout = values.hitl.timeoutSeconds
@@ -422,6 +498,21 @@ async function save() {
         maxToolCalls: Number(form.maxToolCalls),
         subagentMaxToolCalls: Number(form.subagentMaxToolCalls),
         maxHypotheses: Number(form.maxHypotheses),
+        workProfileBudgets: Object.fromEntries(
+          workProfileDefinitions.map((definition) => {
+            const budget = form.workProfileBudgets[definition.id]
+            return [
+              definition.id,
+              {
+                minutes: Number(budget.minutes),
+                hypotheses: Number(budget.hypotheses),
+                activeHypotheses: Number(budget.activeHypotheses),
+                workerMinutes: Number(budget.workerMinutes),
+                workerToolCalls: Number(budget.workerToolCalls),
+              },
+            ]
+          }),
+        ),
       },
       hitl: {
         enabled: form.hitlEnabled,
@@ -1337,6 +1428,41 @@ onMounted(async () => {
           />
           <small class="field-hint">{{ t('settings.maxHypothesesHint') }}</small>
         </label>
+        <section class="work-profile-budget-section">
+          <div class="work-profile-budget-heading">
+            <div>
+              <h3>{{ t('settings.workProfileBudgetTitle') }}</h3>
+              <small class="field-hint">{{ t('settings.workProfileBudgetHint') }}</small>
+              <small class="field-hint">{{ t('settings.workProfileBudgetSessionHint') }}</small>
+            </div>
+          </div>
+          <div class="work-profile-budget-table">
+            <div class="work-profile-budget-row work-profile-budget-header">
+              <strong>{{ t('settings.workProfileScene') }}</strong>
+              <span v-for="field in workProfileBudgetFields" :key="field.key">
+                {{ t(field.labelKey) }}
+              </span>
+            </div>
+            <div
+              v-for="definition in workProfileDefinitions"
+              :key="definition.id"
+              class="work-profile-budget-row"
+            >
+              <strong>{{ t(definition.labelKey) }}</strong>
+              <label v-for="field in workProfileBudgetFields" :key="field.key">
+                <span class="sr-only">{{ t(field.labelKey) }}</span>
+                <input
+                  v-model.number="form.workProfileBudgets[definition.id][field.key]"
+                  type="number"
+                  min="0"
+                  max="100000000"
+                  :disabled="!writable"
+                  :aria-label="`${t(definition.labelKey)} ${t(field.labelKey)}`"
+                />
+              </label>
+            </div>
+          </div>
+        </section>
       </article>
 
       <article v-show="activeSection === 'tools'" class="business-card">
@@ -2902,6 +3028,77 @@ onMounted(async () => {
   color: var(--text-muted);
   font-size: 10px;
   line-height: 1.55;
+}
+
+.work-profile-budget-section {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.work-profile-budget-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.work-profile-budget-heading h3 {
+  margin: 0 0 3px;
+  font-size: 12px;
+}
+
+.work-profile-budget-heading .field-hint {
+  display: block;
+}
+
+.work-profile-budget-table {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.work-profile-budget-row {
+  display: grid;
+  grid-template-columns: minmax(130px, 1.3fr) repeat(5, minmax(88px, 1fr));
+  gap: 8px;
+  align-items: center;
+  min-width: 760px;
+  padding: 7px 9px;
+  border-top: 1px solid var(--border);
+}
+
+.work-profile-budget-row:first-child {
+  border-top: 0;
+}
+
+.work-profile-budget-header {
+  background: var(--surface-soft);
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.work-profile-budget-row strong {
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.work-profile-budget-row input {
+  width: 100%;
+  min-width: 0;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .settings-save-row {

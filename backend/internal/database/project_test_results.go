@@ -1223,12 +1223,14 @@ func (db *DB) ListDependencyBlockedProjectHypotheses(
 	assetID string,
 	factKey string,
 ) ([]ProjectTestResult, error) {
+	projectID = strings.TrimSpace(projectID)
+	assetID = strings.TrimSpace(assetID)
+	factKey = strings.TrimSpace(factKey)
 	rows, err := db.QueryContext(
 		ctx,
 		`SELECT `+projectTestResultColumns+`
 		 FROM project_test_results
 		 WHERE project_id = ?
-		   AND asset_id = ?
 		   AND status = 'blocked'
 		   AND execution_state = 'blocked'
 		   AND (
@@ -1236,18 +1238,8 @@ func (db *DB) ListDependencyBlockedProjectHypotheses(
 		     OR state_reason LIKE 'dependency_reevaluation:%'
 		   )
 		   AND requires_json NOT IN ('', '[]')
-		   AND EXISTS (
-		     SELECT 1
-		     FROM json_each(
-		       CASE WHEN json_valid(project_test_results.requires_json)
-		            THEN project_test_results.requires_json ELSE '[]' END
-		     )
-		     WHERE value = ?
-		   )
 		 ORDER BY priority DESC, created_at ASC`,
-		strings.TrimSpace(projectID),
-		strings.TrimSpace(assetID),
-		strings.TrimSpace(factKey),
+		projectID,
 	)
 	if err != nil {
 		return nil, err
@@ -1259,7 +1251,28 @@ func (db *DB) ListDependencyBlockedProjectHypotheses(
 		if scanErr != nil {
 			return nil, scanErr
 		}
-		items = append(items, item)
+		matched := false
+		for _, raw := range item.Requires {
+			ref, parseErr := ParseProjectFactDependencyRef(raw)
+			if parseErr != nil {
+				continue
+			}
+			ref = ref.WithDefaultAsset(item.AssetID)
+			if ref.FactKey != factKey {
+				continue
+			}
+			if ref.Scope == ProjectFactDependencyScopeProject && assetID == "" {
+				matched = true
+				break
+			}
+			if ref.Scope == ProjectFactDependencyScopeAsset && ref.AssetID == assetID {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			items = append(items, item)
+		}
 	}
 	return items, rows.Err()
 }
@@ -1267,9 +1280,13 @@ func (db *DB) ListDependencyBlockedProjectHypotheses(
 func (db *DB) ProjectFactKeyUsedByAuditDAG(
 	ctx context.Context,
 	projectID string,
+	assetID string,
 	factKey string,
 ) (bool, error) {
 	var used bool
+	projectAsset := strings.TrimSpace(assetID)
+	scopedProject := "project:" + strings.TrimSpace(factKey)
+	scopedAsset := "asset:" + projectAsset + ":" + strings.TrimSpace(factKey)
 	err := db.QueryRowContext(
 		ctx,
 		`SELECT EXISTS (
@@ -1283,7 +1300,13 @@ func (db *DB) ProjectFactKeyUsedByAuditDAG(
 		           CASE WHEN json_valid(project_test_results.requires_json)
 		                THEN project_test_results.requires_json ELSE '[]' END
 		         )
-		         WHERE value = ?
+		         WHERE (
+		           value IN (?, ?) AND project_test_results.asset_id = ?
+		         ) OR (
+		           ? = '' AND value IN (?, ?)
+		         ) OR (
+		           value IN (?, ?)
+		         )
 		       )
 		       OR EXISTS (
 		         SELECT 1
@@ -1291,13 +1314,33 @@ func (db *DB) ProjectFactKeyUsedByAuditDAG(
 		           CASE WHEN json_valid(project_test_results.produces_json)
 		                THEN project_test_results.produces_json ELSE '[]' END
 		         )
-		         WHERE value = ?
+		         WHERE (
+		           value IN (?, ?) AND project_test_results.asset_id = ?
+		         ) OR (
+		           ? = '' AND value IN (?, ?)
+		         ) OR (
+		           value IN (?, ?)
+		         )
 		       )
 		     )
 		 )`,
 		strings.TrimSpace(projectID),
 		strings.TrimSpace(factKey),
+		"fact:"+strings.TrimSpace(factKey),
+		projectAsset,
+		projectAsset,
+		scopedProject,
+		"fact:"+scopedProject,
+		scopedAsset,
+		"fact:"+scopedAsset,
 		strings.TrimSpace(factKey),
+		"fact:"+strings.TrimSpace(factKey),
+		projectAsset,
+		projectAsset,
+		scopedProject,
+		"fact:"+scopedProject,
+		scopedAsset,
+		"fact:"+scopedAsset,
 	).Scan(&used)
 	return used, err
 }
@@ -1310,6 +1353,9 @@ func (db *DB) ProjectIntentProducesFactKey(
 	factKey string,
 ) (bool, error) {
 	var produced bool
+	projectAsset := strings.TrimSpace(assetID)
+	scopedProject := "project:" + strings.TrimSpace(factKey)
+	scopedAsset := "asset:" + projectAsset + ":" + strings.TrimSpace(factKey)
 	err := db.QueryRowContext(
 		ctx,
 		`SELECT CASE WHEN COUNT(*) = 1 AND MAX(intent_id) = ? THEN 1 ELSE 0 END
@@ -1317,7 +1363,6 @@ func (db *DB) ProjectIntentProducesFactKey(
 		   SELECT intent_id
 		   FROM project_test_results
 		   WHERE project_id = ?
-		     AND asset_id = ?
 		     AND status NOT IN ('blocked', 'stopped')
 		     AND execution_state NOT IN ('blocked', 'stopped')
 		     AND EXISTS (
@@ -1326,13 +1371,25 @@ func (db *DB) ProjectIntentProducesFactKey(
 		         CASE WHEN json_valid(project_test_results.produces_json)
 		              THEN project_test_results.produces_json ELSE '[]' END
 		       )
-		       WHERE value = ?
+		       WHERE (
+		         value IN (?, ?) AND project_test_results.asset_id = ?
+		       ) OR (
+		         ? = '' AND value IN (?, ?)
+		       ) OR (
+		         value IN (?, ?)
+		       )
 		     )
 		 )`,
 		strings.TrimSpace(intentID),
 		strings.TrimSpace(projectID),
-		strings.TrimSpace(assetID),
 		strings.TrimSpace(factKey),
+		"fact:"+strings.TrimSpace(factKey),
+		projectAsset,
+		projectAsset,
+		scopedProject,
+		"fact:"+scopedProject,
+		scopedAsset,
+		"fact:"+scopedAsset,
 	).Scan(&produced)
 	return produced, err
 }
@@ -1452,7 +1509,19 @@ func (db *DB) ReconcileAuditFactProducerDeclarations(ctx context.Context) (int, 
 		             CASE WHEN json_valid(dependency.requires_json)
 		                  THEN dependency.requires_json ELSE '[]' END
 		           )
-		           WHERE value = fact.key
+		           WHERE (
+		             value IN (
+		               fact.key,
+		               'fact:' || fact.key,
+		               'asset:' || fact.asset_id || ':' || fact.key,
+		               'fact:asset:' || fact.asset_id || ':' || fact.key
+		             )
+		           ) OR (
+		             fact.asset_id = '' AND value IN (
+		               'project:' || fact.key,
+		               'fact:project:' || fact.key
+		             )
+		           )
 		         )
 		     )
 		   )`,
@@ -1673,35 +1742,25 @@ func (db *DB) ReblockProjectHypothesesForInvalidDependency(
 	defer func() { _ = tx.Rollback() }()
 	rows, err := tx.QueryContext(
 		ctx,
-		`SELECT id, intent_id, requires_json, status, state_reason
+		`SELECT asset_id, id, intent_id, requires_json, status, state_reason
 		 FROM project_test_results
 		 WHERE project_id = ?
-		   AND asset_id = ?
 		   AND status IN ('untested', 'paused')
 		   AND LOWER(state_reason) NOT LIKE 'user_%'
-		   AND EXISTS (
-		     SELECT 1
-		     FROM json_each(
-		       CASE WHEN json_valid(project_test_results.requires_json)
-		            THEN project_test_results.requires_json ELSE '[]' END
-		     )
-		     WHERE value = ?
-		   )
 		 ORDER BY priority DESC, created_at ASC`,
 		projectID,
-		assetID,
-		factKey,
 	)
 	if err != nil {
 		return nil, err
 	}
 	type candidate struct {
-		id, intentID, requiresJSON, status, stateReason string
+		assetID, id, intentID, requiresJSON, status, stateReason string
 	}
 	candidates := make([]candidate, 0)
 	for rows.Next() {
 		var item candidate
 		if err := rows.Scan(
+			&item.assetID,
 			&item.id,
 			&item.intentID,
 			&item.requiresJSON,
@@ -1710,6 +1769,28 @@ func (db *DB) ReblockProjectHypothesesForInvalidDependency(
 		); err != nil {
 			_ = rows.Close()
 			return nil, err
+		}
+		matched := false
+		for _, raw := range decodeEvidenceRefs(item.requiresJSON) {
+			ref, parseErr := ParseProjectFactDependencyRef(raw)
+			if parseErr != nil {
+				continue
+			}
+			ref = ref.WithDefaultAsset(item.assetID)
+			if ref.FactKey != factKey {
+				continue
+			}
+			if ref.Scope == ProjectFactDependencyScopeProject && assetID == "" {
+				matched = true
+				break
+			}
+			if ref.Scope == ProjectFactDependencyScopeAsset && ref.AssetID == assetID {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			continue
 		}
 		candidates = append(candidates, item)
 	}
@@ -1726,7 +1807,7 @@ func (db *DB) ReblockProjectHypothesesForInvalidDependency(
 			ctx,
 			tx,
 			projectID,
-			assetID,
+			item.assetID,
 			item.requiresJSON,
 		)
 		if readyErr != nil {
@@ -1739,7 +1820,7 @@ func (db *DB) ReblockProjectHypothesesForInvalidDependency(
 			ctx,
 			tx,
 			projectID,
-			assetID,
+			item.assetID,
 			item.requiresJSON,
 		)
 		if missingErr != nil {
@@ -1807,47 +1888,53 @@ func missingProjectDependencyKeys(
 	assetID string,
 	requiresJSON string,
 ) ([]string, error) {
-	rows, err := querier.QueryContext(
-		ctx,
-		`SELECT DISTINCT TRIM(required.value) AS key
-		 FROM json_each(
-		   CASE WHEN json_valid(?) THEN ? ELSE '[]' END
-		 ) AS required
-		 WHERE TRIM(required.value) <> ''
-		   AND NOT EXISTS (
-		     SELECT 1
-		     FROM project_facts fact
-		     WHERE fact.project_id = ?
-		       AND fact.asset_id = ?
-		       AND fact.key = required.value
-		       AND fact.valid_to = 0
-		       AND fact.superseded_by = ''
-		       AND fact.tainted = 0
-		       AND fact.confidence >= 70
-		       AND TRIM(fact.body) <> ''
-		       AND TRIM(fact.evidence) <> ''
-		       AND fact.contradicted_by = ''
-		       AND fact.conflict_reason = ''
-		   )
-		 ORDER BY key`,
-		strings.TrimSpace(requiresJSON),
-		strings.TrimSpace(requiresJSON),
-		strings.TrimSpace(projectID),
-		strings.TrimSpace(assetID),
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	keys := make([]string, 0)
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
+	missing := make([]string, 0)
+	seen := make(map[string]bool)
+	for _, raw := range decodeEvidenceRefs(requiresJSON) {
+		ref, err := ParseProjectFactDependencyRef(raw)
+		if err != nil {
+			if !seen[raw] {
+				seen[raw] = true
+				missing = append(missing, raw)
+			}
+			continue
+		}
+		ref = ref.WithDefaultAsset(assetID)
+		factAssetID := ref.AssetID
+		if ref.Scope == ProjectFactDependencyScopeProject {
+			factAssetID = ""
+		}
+		var ready bool
+		err = querier.QueryRowContext(
+			ctx,
+			`SELECT EXISTS (
+			   SELECT 1
+			   FROM project_facts fact
+			   WHERE fact.project_id = ?
+			     AND fact.asset_id = ?
+			     AND fact.key = ?
+			     AND fact.valid_to = 0
+			     AND fact.superseded_by = ''
+			     AND fact.tainted = 0
+			     AND fact.confidence >= 70
+			     AND TRIM(fact.body) <> ''
+			     AND TRIM(fact.evidence) <> ''
+			     AND fact.contradicted_by = ''
+			     AND fact.conflict_reason = ''
+			 )`,
+			strings.TrimSpace(projectID),
+			factAssetID,
+			ref.FactKey,
+		).Scan(&ready)
+		if err != nil {
 			return nil, err
 		}
-		keys = append(keys, key)
+		if !ready && !seen[ref.String()] {
+			seen[ref.String()] = true
+			missing = append(missing, ref.String())
+		}
 	}
-	return keys, rows.Err()
+	return missing, nil
 }
 
 func auditDependenciesReady(
@@ -1857,37 +1944,46 @@ func auditDependenciesReady(
 	assetID string,
 	requiresJSON string,
 ) (bool, error) {
-	var ready bool
-	err := querier.QueryRowContext(
-		ctx,
-		`SELECT NOT EXISTS (
-		   SELECT 1
-		   FROM json_each(
-		     CASE WHEN json_valid(?) THEN ? ELSE '[]' END
-		   ) AS required
-		   WHERE TRIM(required.value) <> ''
-		     AND NOT EXISTS (
-		       SELECT 1
-		       FROM project_facts fact
-		       WHERE fact.project_id = ?
-		         AND fact.asset_id = ?
-		         AND fact.key = required.value
-		         AND fact.valid_to = 0
-		   AND fact.superseded_by = ''
-		         AND fact.tainted = 0
-		         AND fact.confidence >= 70
-		         AND TRIM(fact.body) <> ''
-		         AND TRIM(fact.evidence) <> ''
-		         AND fact.contradicted_by = ''
-		         AND fact.conflict_reason = ''
-		     )
-		 )`,
-		strings.TrimSpace(requiresJSON),
-		strings.TrimSpace(requiresJSON),
-		strings.TrimSpace(projectID),
-		strings.TrimSpace(assetID),
-	).Scan(&ready)
-	return ready, err
+	for _, raw := range decodeEvidenceRefs(requiresJSON) {
+		ref, err := ParseProjectFactDependencyRef(raw)
+		if err != nil {
+			return false, err
+		}
+		ref = ref.WithDefaultAsset(assetID)
+		factAssetID := ref.AssetID
+		if ref.Scope == ProjectFactDependencyScopeProject {
+			factAssetID = ""
+		}
+		var ready bool
+		err = querier.QueryRowContext(
+			ctx,
+			`SELECT EXISTS (
+			   SELECT 1
+			   FROM project_facts fact
+			   WHERE fact.project_id = ?
+			     AND fact.asset_id = ?
+			     AND fact.key = ?
+			     AND fact.valid_to = 0
+			     AND fact.superseded_by = ''
+			     AND fact.tainted = 0
+			     AND fact.confidence >= 70
+			     AND TRIM(fact.body) <> ''
+			     AND TRIM(fact.evidence) <> ''
+			     AND fact.contradicted_by = ''
+			     AND fact.conflict_reason = ''
+			 )`,
+			strings.TrimSpace(projectID),
+			factAssetID,
+			ref.FactKey,
+		).Scan(&ready)
+		if err != nil {
+			return false, err
+		}
+		if !ready {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // ListProjectTestResultsByStatus 返回所有项目中指定状态的假设，用于启动时证据复核。
@@ -2198,6 +2294,28 @@ func (db *DB) GetProjectTestResultByID(
 	return &item, nil
 }
 
+func (db *DB) GetProjectTestResultByIntentID(
+	ctx context.Context,
+	projectID string,
+	intentID string,
+) (*ProjectTestResult, error) {
+	row := db.QueryRowContext(
+		ctx,
+		`SELECT `+projectTestResultColumns+`
+		 FROM project_test_results
+		 WHERE project_id = ? AND intent_id = ?
+		 ORDER BY created_at DESC, id DESC
+		 LIMIT 1`,
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(intentID),
+	)
+	item, err := scanProjectTestResult(row)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return &item, err
+}
+
 func (db *DB) StartProjectHypothesis(
 	ctx context.Context,
 	projectID string,
@@ -2308,6 +2426,7 @@ func (db *DB) claimNextProjectHypothesis(
 		projectID,
 		originConversationID,
 		assetID,
+		"",
 		assetlessOnly,
 		scopeFilter,
 	)
@@ -2323,6 +2442,7 @@ func claimNextProjectHypothesisWithQuerier(
 	projectID string,
 	originConversationID string,
 	assetID string,
+	targetID string,
 	assetlessOnly bool,
 	scopeFilter string,
 ) (*ProjectTestResult, error) {
@@ -2338,6 +2458,44 @@ func claimNextProjectHypothesisWithQuerier(
 	if strings.TrimSpace(assetID) != "" {
 		assetFilter = " AND candidate.asset_id = ?"
 	}
+	targetFilter := ""
+	if strings.TrimSpace(targetID) != "" {
+		targetFilter = " AND candidate.id = ?"
+	}
+	singleRunningAssetFilter := ""
+	if strings.TrimSpace(assetID) != "" {
+		singleRunningAssetFilter = `
+              AND NOT EXISTS (
+                SELECT 1
+                FROM project_test_results AS active
+                WHERE active.project_id = candidate.project_id
+                  AND active.asset_id = candidate.asset_id
+                  AND active.origin_conversation_id = candidate.origin_conversation_id
+                  AND (
+                    active.status = 'running'
+                    OR active.execution_state = 'running'
+                  )
+              )`
+	}
+	dependencyValue := `CASE
+		WHEN LOWER(TRIM(required.value)) LIKE 'fact:%'
+		THEN TRIM(SUBSTR(TRIM(required.value), 6))
+		ELSE TRIM(required.value)
+	END`
+	dependencyAsset := fmt.Sprintf(`CASE
+		WHEN LOWER(%s) LIKE 'project:%%' THEN ''
+		WHEN LOWER(%s) LIKE 'asset:%%' AND INSTR(SUBSTR(%s, 7), ':') > 0
+		THEN SUBSTR(SUBSTR(%s, 7), 1, INSTR(SUBSTR(%s, 7), ':') - 1)
+		WHEN LOWER(%s) LIKE 'asset:%%' THEN '__invalid_asset__'
+		ELSE candidate.asset_id
+	END`, dependencyValue, dependencyValue, dependencyValue, dependencyValue, dependencyValue, dependencyValue)
+	dependencyKey := fmt.Sprintf(`CASE
+		WHEN LOWER(%s) LIKE 'project:%%' THEN SUBSTR(%s, 9)
+		WHEN LOWER(%s) LIKE 'asset:%%' AND INSTR(SUBSTR(%s, 7), ':') > 0
+		THEN SUBSTR(SUBSTR(%s, 7), INSTR(SUBSTR(%s, 7), ':') + 1)
+		WHEN LOWER(%s) LIKE 'asset:%%' THEN '__invalid_fact__'
+		ELSE %s
+	END`, dependencyValue, dependencyValue, dependencyValue, dependencyValue, dependencyValue, dependencyValue, dependencyValue, dependencyValue)
 	query := `UPDATE project_test_results
 		 SET status = 'running',
 		     execution_state = 'running',
@@ -2353,6 +2511,8 @@ func claimNextProjectHypothesisWithQuerier(
 			WHERE candidate.project_id = ?
 			  ` + originFilter + `
 			  ` + assetFilter + `
+			  ` + targetFilter + `
+              ` + singleRunningAssetFilter + `
 			  ` + scopeFilter + `
 			  AND (candidate.execution_state = 'open' OR candidate.status = 'untested')
 			  AND NOT EXISTS (
@@ -2366,8 +2526,8 @@ func claimNextProjectHypothesisWithQuerier(
 			        SELECT 1
 			        FROM project_facts fact
 			        WHERE fact.project_id = candidate.project_id
-			          AND fact.asset_id = candidate.asset_id
-			          AND fact.key = required.value
+			          AND fact.asset_id = ` + dependencyAsset + `
+			          AND fact.key = ` + dependencyKey + `
 			          AND fact.valid_to = 0
 			          AND fact.superseded_by = ''
 			          AND fact.tainted = 0
@@ -2404,6 +2564,9 @@ func claimNextProjectHypothesisWithQuerier(
 	}
 	if strings.TrimSpace(assetID) != "" {
 		args = append(args, strings.TrimSpace(assetID))
+	}
+	if strings.TrimSpace(targetID) != "" {
+		args = append(args, strings.TrimSpace(targetID))
 	}
 	row := querier.QueryRowContext(ctx, query, args...)
 	item, err := scanProjectTestResult(row)
@@ -2881,6 +3044,77 @@ func (db *DB) CountActiveProjectHypothesesForConversationAsset(
 	return count, err
 }
 
+// CountRunnableProjectHypothesesForConversationAsset counts only hypotheses
+// that a Worker can claim now. Paused hypotheses remain recoverable debt and
+// must not make an asset appear actively executing.
+func (db *DB) CountRunnableProjectHypothesesForConversationAsset(
+	ctx context.Context,
+	projectID string,
+	conversationID string,
+	assetID string,
+) (int, error) {
+	var count int
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM project_test_results
+		 WHERE project_id = ?
+		   AND origin_conversation_id = ?
+		   AND asset_id = ?
+		   AND (
+		     execution_state IN ('open', 'running')
+		     OR status IN ('untested', 'running')
+		   )`,
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(conversationID),
+		strings.TrimSpace(assetID),
+	).Scan(&count)
+	return count, err
+}
+
+func (db *DB) CountOpenProjectHypothesesForConversationAsset(
+	ctx context.Context,
+	projectID string,
+	conversationID string,
+	assetID string,
+) (int, error) {
+	var count int
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM project_test_results
+		 WHERE project_id = ?
+		   AND origin_conversation_id = ?
+		   AND asset_id = ?
+		   AND (
+		     execution_state = 'open'
+		     OR status = 'untested'
+		   )`,
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(conversationID),
+		strings.TrimSpace(assetID),
+	).Scan(&count)
+	return count, err
+}
+
+func (db *DB) CountProjectHypothesesForConversationAsset(
+	ctx context.Context,
+	projectID string,
+	conversationID string,
+	assetID string,
+) (int, error) {
+	var count int
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM project_test_results
+		 WHERE project_id = ?
+		   AND origin_conversation_id = ?
+		   AND asset_id = ?`,
+		strings.TrimSpace(projectID),
+		strings.TrimSpace(conversationID),
+		strings.TrimSpace(assetID),
+	).Scan(&count)
+	return count, err
+}
+
 func (db *DB) CountProjectHypothesesForAssetSince(
 	ctx context.Context,
 	projectID string,
@@ -2966,6 +3200,60 @@ func (db *DB) PauseRunningProjectHypothesesForConversation(
 		projectID,
 		projectID,
 		conversationID,
+	)
+	return result.RowsAffected()
+}
+
+func (db *DB) PauseRunningProjectHypothesesForConversationAsset(
+	ctx context.Context,
+	projectID string,
+	conversationID string,
+	assetID string,
+	reason string,
+) (int64, error) {
+	projectID = strings.TrimSpace(projectID)
+	conversationID = strings.TrimSpace(conversationID)
+	assetID = strings.TrimSpace(assetID)
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "资产焦点切换，Worker 已释放为可恢复状态"
+	}
+	now := time.Now().UTC()
+	result, err := db.ExecContext(
+		ctx,
+		`UPDATE project_test_results
+		 SET status = 'paused',
+		     execution_state = 'paused',
+		     state_reason = ?,
+		     updated_at = ?
+		 WHERE project_id = ?
+		   AND origin_conversation_id = ?
+		   AND asset_id = ?
+		   AND (execution_state = 'running' OR status = 'running')`,
+		reason,
+		now.Unix(),
+		projectID,
+		conversationID,
+		assetID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = db.ExecContext(
+		ctx,
+		`UPDATE project_graph_nodes
+		 SET status = 'paused', updated_at = ?
+		 WHERE project_id = ? AND kind = 'intent'
+		   AND id IN (
+		     SELECT intent_id FROM project_test_results
+		     WHERE project_id = ? AND origin_conversation_id = ?
+		       AND asset_id = ? AND execution_state = 'paused' AND intent_id <> ''
+		   )`,
+		now.Unix(),
+		projectID,
+		projectID,
+		conversationID,
+		assetID,
 	)
 	return result.RowsAffected()
 }

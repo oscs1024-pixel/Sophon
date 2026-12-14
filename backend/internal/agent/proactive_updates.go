@@ -369,7 +369,7 @@ func (s *Service) generateProactiveUpdate(
 	conversationTitle string,
 	events []proactivePromptEvent,
 ) (string, error) {
-	if s == nil || s.model == nil {
+	if s == nil || s.modelForRole("main") == nil {
 		return proactiveFallbackSummary(events), nil
 	}
 	encoded, err := json.Marshal(events)
@@ -395,10 +395,7 @@ func (s *Service) generateProactiveUpdate(
 		conversationTitle,
 		wrapUntrustedBlock(string(encoded), "background-events", nonce),
 	)
-	chatModel := s.model
-	if withoutTools, toolErr := chatModel.WithTools(nil); toolErr == nil && withoutTools != nil {
-		chatModel = withoutTools
-	}
+	chatModel := s.dynamicModelForRole("main")
 	messages := []*schema.Message{
 		schema.SystemMessage(instruction),
 		schema.UserMessage(user),
@@ -418,7 +415,7 @@ func (s *Service) generateProactiveUpdate(
 			"",
 			messages,
 			"proactive",
-			s.configSnapshot().LLMModel,
+			s.modelNameForRole("main"),
 		).record(ctx, response)
 	}
 	return strings.TrimSpace(response.Content), nil

@@ -30,6 +30,17 @@ func TestRegistryMigratesDatabaseRolesToYAMLAndUsesYAMLAsSource(t *testing.T) {
 		}
 	}
 	root := t.TempDir()
+	systemDir := filepath.Join(root, "system")
+	if err := os.MkdirAll(systemDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(systemDir, "system-main-agent.yaml"),
+		[]byte("schema_version: 1\nid: system-main-agent\nkind: system_agent\nname: 主 Agent\nprompt: YAML 主 Agent Prompt\nenabled: true\nmandatory: true\neditable: false\ndisableable: false\n"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
 	registry := NewRegistry(root, db)
 	if err := registry.Initialize(t.Context()); err != nil {
 		t.Fatal(err)
@@ -68,6 +79,41 @@ func TestRegistryMigratesDatabaseRolesToYAMLAndUsesYAMLAsSource(t *testing.T) {
 	role, err = restarted.Get(t.Context(), "role-custom")
 	if err != nil || role.Prompt != "YAML 自定义 Prompt" {
 		t.Fatalf("重启迁移不应覆盖用户 YAML: %+v err=%v", role, err)
+	}
+}
+
+func TestRegistryDoesNotMigrateRetiredSystemRolesFromDatabase(t *testing.T) {
+	db := openRegistryTestDB(t)
+	now := time.Now().UTC()
+	for _, role := range []database.AgentRole{
+		{
+			ID: "system-deep-path-subagent", Name: "Deep Path 子 Agent",
+			Prompt: "旧 Prompt", Kind: KindSystemAgent, Builtin: true, Enabled: true,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "system-report-agent", Name: "报告规范",
+			Prompt: "旧 Prompt", Kind: KindSystemAgent, Builtin: true, Enabled: true,
+			CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if err := db.CreateAgentRole(t.Context(), role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := t.TempDir()
+	registry := NewRegistry(root, db)
+	if err := registry.Initialize(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"system-deep-path-subagent", "system-report-agent"} {
+		if path := registry.SourcePath(id); path != "" {
+			t.Fatalf("退役系统角色 %s 不应迁移到 YAML: %s", id, path)
+		}
+		expected := filepath.Join(root, "system", id+".yaml")
+		if _, err := os.Stat(expected); !os.IsNotExist(err) {
+			t.Fatalf("退役系统角色 %s 被错误导出: %v", id, err)
+		}
 	}
 }
 
@@ -160,12 +206,55 @@ func TestRegistryMigratesLegacyTopLevelYAMLWithoutBreakingRoleID(t *testing.T) {
 		t.Fatal(err)
 	}
 	role, err := registry.Get(t.Context(), "legacy-profile-id")
-	if err != nil || role.Prompt != "数据库中的用户修改" || role.SourcePath != legacyPath {
+	if err != nil || role.Prompt != "旧 YAML 内容" || role.SourcePath != legacyPath {
 		t.Fatalf("旧顶层 YAML 迁移错误: %+v err=%v", role, err)
 	}
 	raw, err := os.ReadFile(legacyPath)
 	if err != nil || !strings.Contains(string(raw), "id: legacy-profile-id") {
 		t.Fatalf("旧 YAML 未写入稳定角色 ID: %s err=%v", raw, err)
+	}
+	cached, err := db.GetAgentRole(t.Context(), "legacy-profile-id")
+	if err != nil || cached.Prompt != "旧 YAML 内容" {
+		t.Fatalf("数据库缓存未同步 YAML 方法模板: %+v err=%v", cached, err)
+	}
+}
+
+func TestRegistryExplicitTaskProfileYAMLOverridesDatabaseCache(t *testing.T) {
+	db := openRegistryTestDB(t)
+	now := time.Now().UTC()
+	if err := db.CreateAgentRole(t.Context(), database.AgentRole{
+		ID: "stable-pentest-profile", Name: "渗透测试", Prompt: "你是旧版身份型渗透测试角色",
+		Enabled: true, Builtin: true, CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	path := filepath.Join(root, "profiles", "渗透测试.yaml")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	methodPrompt := "适用场景：Web 授权测试。\n方法建议：先建立攻击面，再验证高价值路线。"
+	rawYAML := "schema_version: 1\nid: stable-pentest-profile\nkind: task_profile\nname: 渗透测试\nuser_prompt: |-\n  " +
+		strings.ReplaceAll(methodPrompt, "\n", "\n  ") + "\nenabled: true\n"
+	if err := os.WriteFile(path, []byte(rawYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	registry := NewRegistry(root, db)
+	if err := registry.Initialize(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	role, err := registry.Get(t.Context(), "stable-pentest-profile")
+	if err != nil || role.Prompt != methodPrompt {
+		t.Fatalf("运行时应读取 YAML 方法模板: %+v err=%v", role, err)
+	}
+	cached, err := db.GetAgentRole(t.Context(), "stable-pentest-profile")
+	if err != nil || cached.Prompt != methodPrompt {
+		t.Fatalf("数据库缓存应同步 YAML 方法模板: %+v err=%v", cached, err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(raw), "适用场景") ||
+		strings.Contains(string(raw), "你是旧版身份型") {
+		t.Fatalf("显式 Task Profile YAML 被错误覆盖: %s err=%v", raw, err)
 	}
 }
 
@@ -238,6 +327,7 @@ func TestRepositorySystemAgentYAMLFilesLoadWithoutDatabase(t *testing.T) {
 		"system-vulnerability-reviewer": false,
 		"system-vulnerability-writer":   false,
 		"system-mission-policy":         false,
+		"system-asset-guard":            false,
 	}
 	roles, err := registry.List(t.Context(), false)
 	if err != nil {

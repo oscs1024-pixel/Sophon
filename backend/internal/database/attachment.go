@@ -213,6 +213,31 @@ func (db *DB) CountPendingAttachments(ctx context.Context, conversationID string
 	return count, err
 }
 
+func (db *DB) CountUnlinkedAttachmentsByIDs(
+	ctx context.Context,
+	conversationID string,
+	ids []string,
+) (int, error) {
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+	args := make([]interface{}, 0, len(ids)+1)
+	args = append(args, strings.TrimSpace(conversationID))
+	for _, id := range ids {
+		args = append(args, strings.TrimSpace(id))
+	}
+	var count int
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*)
+		 FROM attachments
+		 WHERE conversation_id = ? AND message_id IS NULL AND id IN (`+placeholders+`)`,
+		args...,
+	).Scan(&count)
+	return count, err
+}
+
 // LinkAttachments 把未发送的附件关联到消息，返回关联数量。
 func (db *DB) LinkAttachments(
 	ctx context.Context,

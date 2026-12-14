@@ -135,6 +135,10 @@ type Asset struct {
 	Criticality            string                    `json:"criticality"`
 	RiskScore              int                       `json:"riskScore"`
 	HTTPStatusCode         int                       `json:"httpStatusCode"`
+	HTTPIP                 string                    `json:"httpIp,omitempty"`
+	HTTPHost               string                    `json:"httpHost,omitempty"`
+	HTTPPort               int                       `json:"httpPort,omitempty"`
+	HTTPScheme             string                    `json:"httpScheme,omitempty"`
 	HTTPTitle              string                    `json:"httpTitle"`
 	HTTPBodyLength         int64                     `json:"httpBodyLength"`
 	HTTPProbeState         string                    `json:"httpProbeState"`
@@ -286,6 +290,19 @@ func (db *DB) GetProject(ctx context.Context, id, ownerUserID string) (*Project,
 	item.UpdatedAt = time.Unix(updatedAt, 0)
 	item.Constraints = ProjectConstraintsText(item.Goals)
 	return &item, nil
+}
+
+func (db *DB) GetProjectOwnerUserID(ctx context.Context, projectID string) (string, error) {
+	var ownerUserID string
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT owner_user_id FROM projects WHERE id = ?`,
+		strings.TrimSpace(projectID),
+	).Scan(&ownerUserID)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(ownerUserID), nil
 }
 
 func (db *DB) GetActiveProject(
@@ -957,6 +974,36 @@ func (db *DB) ListProjectFactsByAsset(
 	return items, rows.Err()
 }
 
+func (db *DB) CountProjectFactsForIntent(
+	ctx context.Context,
+	projectID string,
+	assetID string,
+	intentID string,
+) (int, error) {
+	projectID = strings.TrimSpace(projectID)
+	assetID = strings.TrimSpace(assetID)
+	intentID = strings.TrimSpace(intentID)
+	if projectID == "" || intentID == "" {
+		return 0, nil
+	}
+	var count int
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*)
+         FROM project_facts
+         WHERE project_id = ?
+           AND asset_id = ?
+           AND valid_to = 0
+           AND superseded_by = ''
+           AND tainted = 0
+           AND instr(relation, ?) > 0`,
+		projectID,
+		assetID,
+		"intent:"+intentID,
+	).Scan(&count)
+	return count, err
+}
+
 // ListAuditDependencyFactsByAsset returns only facts in the exact audit scope.
 // Unlike ListProjectFactsByAsset, project-level facts do not satisfy an
 // asset-specific dependency.
@@ -1297,12 +1344,20 @@ func (db *DB) CreateAsset(ctx context.Context, item Asset) error {
 func (db *DB) ListAssets(ctx context.Context, ownerUserID string) ([]Asset, error) {
 	rows, err := db.QueryContext(
 		ctx,
-		`SELECT id, project_id, owner_user_id, name, kind, value, normalized_value, quality_status, status, source,
-			criticality, risk_score, created_at, updated_at
-		 FROM assets
-		 WHERE owner_user_id = ?
-		   AND LOWER(TRIM(kind)) IN ('domain', 'ip', 'url', 'host', 'source')
-		 ORDER BY updated_at DESC`,
+		`SELECT a.id, a.project_id, a.owner_user_id, a.name, a.kind, a.value,
+		        a.normalized_value, a.quality_status, a.status, a.source,
+		        a.criticality, a.risk_score, a.created_at, a.updated_at,
+		        COALESCE(p.status_code, 0), COALESCE(p.ip, ''),
+		        COALESCE(p.host, ''), COALESCE(p.port, 0), COALESCE(p.scheme, ''),
+		        COALESCE(p.title, ''), COALESCE(p.body_length, 0),
+		        COALESCE(p.probe_state, ''), COALESCE(p.duplicate_of_asset_id, ''),
+		        COALESCE(p.screenshot_state, ''), COALESCE(p.screenshot_error, '')
+		 FROM assets a
+		 LEFT JOIN asset_http_profiles p
+		   ON p.project_id = a.project_id AND p.asset_id = a.id
+		 WHERE a.owner_user_id = ?
+		   AND LOWER(TRIM(a.kind)) IN ('domain', 'ip', 'url', 'host', 'source')
+		 ORDER BY a.updated_at DESC`,
 		ownerUserID,
 	)
 	if err != nil {
@@ -1329,6 +1384,17 @@ func (db *DB) ListAssets(ctx context.Context, ownerUserID string) ([]Asset, erro
 			&item.RiskScore,
 			&createdAt,
 			&updatedAt,
+			&item.HTTPStatusCode,
+			&item.HTTPIP,
+			&item.HTTPHost,
+			&item.HTTPPort,
+			&item.HTTPScheme,
+			&item.HTTPTitle,
+			&item.HTTPBodyLength,
+			&item.HTTPProbeState,
+			&item.HTTPDuplicateOfAssetID,
+			&item.HTTPScreenshotState,
+			&item.HTTPScreenshotError,
 		); err != nil {
 			return nil, err
 		}
@@ -1494,6 +1560,9 @@ func (db *DB) ListAssetsFiltered(
 				OR a.value LIKE ? ESCAPE '\'
 				OR a.kind LIKE ? ESCAPE '\'
 				OR COALESCE(p.title, '') LIKE ? ESCAPE '\'
+				OR COALESCE(p.ip, '') LIKE ? ESCAPE '\'
+				OR COALESCE(p.host, '') LIKE ? ESCAPE '\'
+				OR CAST(COALESCE(p.port, 0) AS TEXT) LIKE ? ESCAPE '\'
 				OR EXISTS (
 					SELECT 1 FROM asset_fingerprints af
 					WHERE af.project_id = a.project_id
@@ -1505,7 +1574,7 @@ func (db *DB) ListAssetsFiltered(
 				)
 			)`,
 		)
-		args = append(args, pattern, pattern, pattern, pattern, pattern)
+		args = append(args, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern)
 	}
 	where := " WHERE " + strings.Join(clauses, " AND ")
 	rows, err := db.QueryContext(
@@ -1513,7 +1582,9 @@ func (db *DB) ListAssetsFiltered(
 		`SELECT a.id, a.project_id, a.owner_user_id, a.name, a.kind, a.value,
 			a.normalized_value, a.quality_status, a.status, a.source,
 			a.criticality, a.risk_score, a.created_at, a.updated_at,
-			COALESCE(p.status_code, 0), COALESCE(p.title, ''),
+			COALESCE(p.status_code, 0), COALESCE(p.ip, ''),
+			COALESCE(p.host, ''), COALESCE(p.port, 0), COALESCE(p.scheme, ''),
+			COALESCE(p.title, ''),
 			COALESCE(p.body_length, 0), COALESCE(p.probe_state, ''),
 			COALESCE(p.duplicate_of_asset_id, ''),
 			COALESCE(p.screenshot_state, ''),
@@ -1549,6 +1620,10 @@ func (db *DB) ListAssetsFiltered(
 			&createdAt,
 			&updatedAt,
 			&item.HTTPStatusCode,
+			&item.HTTPIP,
+			&item.HTTPHost,
+			&item.HTTPPort,
+			&item.HTTPScheme,
 			&item.HTTPTitle,
 			&item.HTTPBodyLength,
 			&item.HTTPProbeState,

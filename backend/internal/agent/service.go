@@ -490,7 +490,10 @@ type Service struct {
 	db                          *database.DB
 	cfg                         config.Config
 	model                       model.ToolCallingChatModel
+	plannerModel                model.ToolCallingChatModel
+	workerModel                 model.ToolCallingChatModel
 	llmKeys                     *llmKeyPool
+	llmKeysByRole               map[string]*llmKeyPool
 	baseTools                   []tool.BaseTool
 	tools                       []tool.BaseTool
 	subagents                   *subAgentRunner
@@ -510,28 +513,33 @@ type Service struct {
 	workerControlMu             sync.Mutex
 	workerControls              map[string]*workerControl
 	// 后台压缩：按会话冷却，避免每轮重复触发。
-	compactMu          sync.Mutex
-	compactLast        map[string]time.Time
-	compactRunning     map[string]bool
-	backgroundWG       sync.WaitGroup
-	draftWorkerOnce    sync.Once
-	draftWorkerWG      sync.WaitGroup
-	draftWorkerActive  atomic.Bool
-	draftWorkerWake    chan struct{}
-	updateWorkerOnce   sync.Once
-	updateWorkerWG     sync.WaitGroup
-	assetTriageOnce    sync.Once
-	assetTriageWG      sync.WaitGroup
-	assetTriageWake    chan struct{}
-	assetTriageRunMu   sync.Mutex
-	assetTriageRuns    map[string]bool
-	assetTriageCancels map[string]context.CancelFunc
-	assetTriageState   map[string]assetTriageState
-	assetScreenshotMu  sync.Mutex
-	assetScreenshot    *storagepkg.Service
-	screenshotCapture  func(context.Context, string) ([]byte, error)
-	screenshotOnce     sync.Once
-	screenshotWG       sync.WaitGroup
+	compactMu           sync.Mutex
+	compactLast         map[string]time.Time
+	compactRunning      map[string]bool
+	backgroundWG        sync.WaitGroup
+	draftWorkerOnce     sync.Once
+	draftWorkerWG       sync.WaitGroup
+	draftWorkerActive   atomic.Bool
+	draftWorkerWake     chan struct{}
+	updateWorkerOnce    sync.Once
+	updateWorkerWG      sync.WaitGroup
+	assetTriageOnce     sync.Once
+	assetTriageWG       sync.WaitGroup
+	assetTriageWake     chan struct{}
+	assetTriageRunMu    sync.Mutex
+	assetTriageRuns     map[string]bool
+	assetTriageCancels  map[string]context.CancelFunc
+	assetTriageState    map[string]assetTriageState
+	assetReadyWakeMu    sync.Mutex
+	assetReadyWakeLast  map[string]time.Time
+	assetReadyWakeTimer map[string]*time.Timer
+	assetReadySeen      map[string]map[string]bool
+	assetScreenshotMu   sync.Mutex
+	assetScreenshot     *storagepkg.Service
+	screenshotCapture   func(context.Context, string) ([]byte, error)
+	screenshotOnce      sync.Once
+	screenshotWG        sync.WaitGroup
+	assetScreenshotWake chan struct{}
 	// 项目图与记忆同步按项目合并，避免每次写回都执行完整全量同步。
 	syncMu       sync.Mutex
 	projectSyncs map[string]*projectSyncState
@@ -558,8 +566,8 @@ type Service struct {
 	reviewCacheMu           sync.Mutex
 	reviewCache             map[string]vulnerabilityReviewCacheEntry
 	llmCircuitMu            sync.Mutex
-	llmCircuitUntil         time.Time
-	llmCircuitReason        string
+	llmCircuits             map[string]llmCircuitState
+	orchestrationStartMu    sync.Mutex
 	vulnerabilityReviewOnce sync.Once
 }
 
@@ -575,31 +583,38 @@ func NewService(
 	tools []tool.BaseTool,
 	knowledgeService *knowledgepkg.Service,
 ) (*Service, error) {
-	chatModel, keyPool, err := buildModelWithKeyPool(context.Background(), cfg)
+	roleModels, err := buildRoleModels(context.Background(), cfg)
 	if err != nil {
 		return nil, err
 	}
 	service := &Service{
-		db:                 db,
-		cfg:                cfg,
-		model:              chatModel,
-		llmKeys:            keyPool,
-		knowledge:          knowledgeService,
-		zhizi:              zhizipkg.NewExecutor(db),
-		projectSyncs:       map[string]*projectSyncState{},
-		registry:           newToolRegistry(),
-		toolCache:          map[string]toolCacheEntry{},
-		intelRuntime:       newIntelSearchRuntime(),
-		jobs:               map[string]toolJobHandle{},
-		orchestrations:     map[string]*backgroundOrchestration{},
-		workerControls:     map[string]*workerControl{},
-		assetTriageWake:    make(chan struct{}, 1),
-		assetTriageRuns:    map[string]bool{},
-		assetTriageCancels: map[string]context.CancelFunc{},
-		assetTriageState:   map[string]assetTriageState{},
-		resourceSlots:      map[string]chan struct{}{},
+		db:                  db,
+		cfg:                 cfg,
+		model:               roleModels.main,
+		plannerModel:        roleModels.planner,
+		workerModel:         roleModels.worker,
+		llmKeys:             roleModels.mainKeys,
+		llmKeysByRole:       roleModels.keyPools,
+		knowledge:           knowledgeService,
+		zhizi:               zhizipkg.NewExecutor(db),
+		projectSyncs:        map[string]*projectSyncState{},
+		registry:            newToolRegistry(),
+		toolCache:           map[string]toolCacheEntry{},
+		intelRuntime:        newIntelSearchRuntime(),
+		jobs:                map[string]toolJobHandle{},
+		orchestrations:      map[string]*backgroundOrchestration{},
+		workerControls:      map[string]*workerControl{},
+		assetTriageWake:     make(chan struct{}, 1),
+		assetTriageRuns:     map[string]bool{},
+		assetTriageCancels:  map[string]context.CancelFunc{},
+		assetTriageState:    map[string]assetTriageState{},
+		assetScreenshotWake: make(chan struct{}, 1),
+		resourceSlots:       map[string]chan struct{}{},
 	}
-	profiles, err := workprofile.Load(cfg.MultiProfileEnabled)
+	profiles, err := workprofile.LoadWithBudgetOverrides(
+		cfg.MultiProfileEnabled,
+		workProfileBudgetOverrides(cfg.WorkProfileBudgets),
+	)
 	if err != nil {
 		if cfg.MultiProfileEnabled {
 			return nil, err
@@ -805,6 +820,7 @@ func (s *Service) RunWithOptions(
 	)
 	var cancelRun context.CancelFunc
 	if maxDurationSeconds > 0 {
+		ctx = withModelTimeBudget(ctx, time.Duration(maxDurationSeconds)*time.Second)
 		ctx, cancelRun = context.WithTimeout(ctx, time.Duration(maxDurationSeconds)*time.Second)
 	} else {
 		ctx, cancelRun = context.WithCancel(ctx)
@@ -1249,7 +1265,9 @@ func (s *Service) RunWithOptions(
 	}
 	buildAgent := func(agentCtx context.Context, limit int, includeTools bool) (*adk.ChatModelAgent, error) {
 		toolsConfig := adk.ToolsConfig{}
-		agentModel := wrapModelTokenBudget(model.ToolCallingChatModel(s.model))
+		agentModel := wrapModelTimeBudget(
+			wrapModelTokenBudget(s.dynamicModelForRole("main")),
+		)
 		if includeTools {
 			toolsConfig.ToolsNodeConfig = compose.ToolsNodeConfig{
 				Tools:               s.activeToolsForMission(agentCtx, agentMode, missionExecution.Plan, missionExecution.Phase),
@@ -1312,6 +1330,22 @@ func (s *Service) RunWithOptions(
 			progress,
 			&capture,
 			tokenBudgetSynthesisPrompt,
+			func(limit int, includeTools bool) (*adk.ChatModelAgent, error) {
+				return buildAgent(summaryCtx, limit, includeTools)
+			},
+		)
+	}
+	forceTimeSummary := func() string {
+		summaryCtx, cancel := budgetSummaryContext(ctx, 30*time.Second)
+		defer cancel()
+		return s.forceSynthesis(
+			summaryCtx,
+			conversationID,
+			userID,
+			assistantMessageID,
+			progress,
+			&capture,
+			runtimeBudgetSynthesisPrompt,
 			func(limit int, includeTools bool) (*adk.ChatModelAgent, error) {
 				return buildAgent(summaryCtx, limit, includeTools)
 			},
@@ -1605,6 +1639,37 @@ func (s *Service) RunWithOptions(
 					runInterruptionReason = fmt.Sprintf("达到单段执行窗口（%d）", segmentLimit)
 				}
 				return result, nil
+			}
+			if errors.Is(runErr, context.DeadlineExceeded) ||
+				errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				budgetExhausted = true
+				notice := fmt.Sprintf(
+					"已达到 Agent 运行时间预算（%d 秒），本轮在强制总结后停止。",
+					maxDurationSeconds,
+				)
+				summary := forceTimeSummary()
+				if strings.TrimSpace(summary) == "" {
+					summary = segmentCapture.finalText()
+				}
+				if strings.TrimSpace(summary) == "" {
+					summary = notice + "已生成内容和项目进度已保留。"
+				} else {
+					summary += "\n\n---\n\n" + notice
+				}
+				result := combineMissionOutput(stageSummary, summary)
+				saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				_ = s.saveAssistantContent(saveCtx, assistantMessageID, result, capture.reasoning.String())
+				saveCancel()
+				if ensureErr := s.ensureTaskFinalMemory(
+					ctx,
+					database.AgentTaskStatusBlocked,
+					result,
+				); ensureErr != nil {
+					log.Printf("agent task memory timeout final write failed conversation=%s: %v", conversationID, ensureErr)
+				}
+				runStatus = database.AgentRunStatusInterrupted
+				runInterruptionReason = "Agent 运行时间预算已耗尽"
+				return result, ErrTaskBudgetExhausted
 			}
 			if finalText == "" {
 				finalText = segmentCapture.finalText()
@@ -1950,7 +2015,7 @@ func (s *Service) runAgentSegment(
 		assistantMessageID,
 		messages,
 		"chat",
-		s.configSnapshot().LLMModel,
+		s.modelNameForRole("main"),
 	)
 	usage.budget = runTokenBudgetFromContext(ctx)
 	return s.runAgentWithStreamFallback(
@@ -2005,7 +2070,7 @@ func (s *Service) runAgentWithStreamFallback(
 		false,
 	)
 	if fallbackErr == nil {
-		s.markLLMHealthy()
+		s.markLLMHealthyForRole("main")
 		log.Printf("agent: 流式响应中断，非流式重试成功")
 		return fallback, nil
 	}
@@ -2413,14 +2478,25 @@ func (s *Service) HITLDefaultEnabled() bool {
 
 // Reload 用新的配置重建模型并替换运行中的配置（LLM、上下文、HITL 等热更新）。
 func (s *Service) Reload(next config.Config) error {
-	chatModel, keyPool, err := buildModelWithKeyPool(context.Background(), next)
+	roleModels, err := buildRoleModels(context.Background(), next)
 	if err != nil {
 		return err
 	}
+	profiles, err := workprofile.LoadWithBudgetOverrides(
+		next.MultiProfileEnabled,
+		workProfileBudgetOverrides(next.WorkProfileBudgets),
+	)
+	if err != nil {
+		return fmt.Errorf("reload work profiles: %w", err)
+	}
 	s.mu.Lock()
 	s.cfg = next
-	s.model = chatModel
-	s.llmKeys = keyPool
+	s.profiles = profiles
+	s.model = roleModels.main
+	s.plannerModel = roleModels.planner
+	s.workerModel = roleModels.worker
+	s.llmKeys = roleModels.mainKeys
+	s.llmKeysByRole = roleModels.keyPools
 	s.mu.Unlock()
 	return nil
 }
@@ -2472,10 +2548,26 @@ func (s *Service) activeTools(ctx context.Context) []tool.BaseTool {
 // activeToolsForMode 返回当前启用的工具；Fast 模式会剔除所有子 Agent 入口。
 func (s *Service) activeToolsForMode(ctx context.Context, mode string) []tool.BaseTool {
 	items := s.activeTools(ctx)
+	filtered := make([]tool.BaseTool, 0, len(items))
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		info, err := item.Info(ctx)
+		if err != nil || info == nil {
+			continue
+		}
+		if info.Name == plannerAddIntentsToolName ||
+			info.Name == planningDecisionToolName {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	items = filtered
 	if normalizeAgentMode(mode) != agentModeFast {
 		return items
 	}
-	filtered := make([]tool.BaseTool, 0, len(items))
+	filtered = make([]tool.BaseTool, 0, len(items))
 	for _, item := range items {
 		if item == nil {
 			continue
@@ -3707,9 +3799,16 @@ func (b *runTokenBudget) snapshotUsed() int {
 }
 
 func tokenBudgetSummaryContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return budgetSummaryContext(parent, 90*time.Second)
+}
+
+func budgetSummaryContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	ctx := context.WithoutCancel(parent)
 	ctx = context.WithValue(ctx, runTokenBudgetKey{}, &runTokenBudget{})
-	return context.WithTimeout(ctx, 90*time.Second)
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	return context.WithTimeout(ctx, timeout)
 }
 
 func newUsageTracker(
@@ -3925,6 +4024,106 @@ func truncateStoredProcessText(value string) string {
 func buildModel(ctx context.Context, cfg config.Config) (model.ToolCallingChatModel, error) {
 	chatModel, _, err := buildModelWithKeyPool(ctx, cfg)
 	return chatModel, err
+}
+
+type roleModelSet struct {
+	main        model.ToolCallingChatModel
+	planner     model.ToolCallingChatModel
+	worker      model.ToolCallingChatModel
+	mainKeys    *llmKeyPool
+	plannerKeys *llmKeyPool
+	workerKeys  *llmKeyPool
+	keyPools    map[string]*llmKeyPool
+}
+
+func buildRoleModels(ctx context.Context, cfg config.Config) (*roleModelSet, error) {
+	mainModelName := firstNonEmpty(cfg.MainModel, cfg.LLMModel)
+	plannerModelName := firstNonEmpty(cfg.PlannerModel, cfg.LLMModel)
+	workerModelName := firstNonEmpty(cfg.WorkerModel, cfg.LLMModel)
+
+	mainCfg := cfg
+	mainCfg.LLMModel = mainModelName
+	mainModel, mainKeys, err := buildModelWithKeyPool(ctx, mainCfg)
+	if err != nil {
+		return nil, err
+	}
+	models := &roleModelSet{
+		main:     mainModel,
+		mainKeys: mainKeys,
+		keyPools: map[string]*llmKeyPool{"main": mainKeys},
+	}
+	if plannerModelName != mainModelName {
+		plannerCfg := cfg
+		plannerCfg.LLMModel = plannerModelName
+		models.planner, models.plannerKeys, err = buildModelWithKeyPool(ctx, plannerCfg)
+		if err != nil {
+			return nil, fmt.Errorf("create planner LLM: %w", err)
+		}
+		models.keyPools["planner"] = models.plannerKeys
+	}
+	if workerModelName == mainModelName {
+		models.worker = nil
+		models.workerKeys = nil
+	} else if workerModelName == plannerModelName && models.planner != nil {
+		models.worker = models.planner
+		models.workerKeys = models.plannerKeys
+	} else {
+		workerCfg := cfg
+		workerCfg.LLMModel = workerModelName
+		models.worker, models.workerKeys, err = buildModelWithKeyPool(ctx, workerCfg)
+		if err != nil {
+			return nil, fmt.Errorf("create worker LLM: %w", err)
+		}
+	}
+	if models.workerKeys != nil {
+		models.keyPools["worker"] = models.workerKeys
+	}
+	return models, nil
+}
+
+func normalizeRoleModelKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "planner":
+		return "planner"
+	case "worker", "subagent":
+		return "worker"
+	default:
+		return "main"
+	}
+}
+
+func (s *Service) modelForRole(kind string) model.ToolCallingChatModel {
+	if s == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	switch normalizeRoleModelKind(kind) {
+	case "planner":
+		if s.plannerModel != nil {
+			return s.plannerModel
+		}
+	case "worker":
+		if s.workerModel != nil {
+			return s.workerModel
+		}
+	}
+	return s.model
+}
+
+func (s *Service) modelNameForRole(kind string) string {
+	if s == nil {
+		return ""
+	}
+	snapshot := s.configSnapshot()
+	switch normalizeRoleModelKind(kind) {
+	case "planner":
+		return firstNonEmpty(snapshot.PlannerModel, snapshot.LLMModel)
+	case "worker":
+		return firstNonEmpty(snapshot.WorkerModel, snapshot.LLMModel)
+	default:
+		return firstNonEmpty(snapshot.MainModel, snapshot.LLMModel)
+	}
 }
 
 func buildModelWithKeyPool(

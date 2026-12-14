@@ -63,6 +63,41 @@ func TestPlanningDecisionCompleteRequiresConfirmedEvidence(t *testing.T) {
 	}
 }
 
+func TestPlanningDecisionNonCompleteRejectsMetGoals(t *testing.T) {
+	decision := PlanningDecision{
+		SchemaVersion: CurrentSchemaVersion,
+		Disposition:   DispositionExplore,
+		Reasoning:     "still exploring",
+		GoalAssessment: GoalAssessment{
+			MetGoals: []GoalAssessmentItem{
+				{
+					GoalID: "goal-partial",
+					EvidenceRefs: []Reference{
+						{Type: ReferenceFact, ID: "fact-partial"},
+					},
+					Reason: "partial progress",
+				},
+			},
+		},
+		CandidateDirections: []CandidateDirection{
+			{
+				LocalKey:         "next",
+				Objective:        "continue",
+				WhyNow:           "test",
+				ExpectedEvidence: []string{"evidence"},
+				SuccessCondition: "success",
+				StopCondition:    "stop",
+				Priority:         80,
+			},
+		},
+	}
+	decision.Normalize()
+	if err := decision.Validate(); err == nil ||
+		!strings.Contains(err.Error(), "只有 complete 决策") {
+		t.Fatalf("非 complete 决策不应填写 met_goals: %v", err)
+	}
+}
+
 func TestDirectionPrerequisiteMustReferenceCurrentDecision(t *testing.T) {
 	decision := PlanningDecision{
 		SchemaVersion: CurrentSchemaVersion,

@@ -138,7 +138,13 @@ func TestDeleteProjectCancelsTasksAndCleansFiles(t *testing.T) {
 		t.Fatalf("写入截图状态失败: %v", err)
 	}
 
-	handler := &BusinessHandler{db: db, manager: manager, storage: storageService}
+	projectAgentController := &recordingProjectAgentController{}
+	handler := &BusinessHandler{
+		db:                     db,
+		manager:                manager,
+		storage:                storageService,
+		projectAgentController: projectAgentController,
+	}
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
 	ginCtx, _ := gin.CreateTestContext(recorder)
@@ -156,6 +162,14 @@ func TestDeleteProjectCancelsTasksAndCleansFiles(t *testing.T) {
 	}
 	if taskItem.Snapshot().Status != task.StatusCancelled {
 		t.Fatalf("项目任务应被取消: %+v", taskItem.Snapshot())
+	}
+	if projectAgentController.triageCancelledCalls != 1 ||
+		projectAgentController.pauseCalls != 1 {
+		t.Fatalf(
+			"项目删除前应取消 Triage 并暂停编排: triage=%d pause=%d",
+			projectAgentController.triageCancelledCalls,
+			projectAgentController.pauseCalls,
+		)
 	}
 	if _, err := db.GetProject(ctx, "project-delete", "user-1"); err == nil {
 		t.Fatalf("项目应被删除")

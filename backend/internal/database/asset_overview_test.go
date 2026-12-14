@@ -66,6 +66,7 @@ func TestListProjectAssetOverviewMergesInventoryAndWorkState(t *testing.T) {
 			t.Fatalf("创建资产失败: %v", err)
 		}
 	}
+	markProjectAssetsHTTPReady(t, db, "project-overview", "user-1")
 	items, total, err := db.ListProjectAssetOverview(
 		ctx,
 		"project-overview",

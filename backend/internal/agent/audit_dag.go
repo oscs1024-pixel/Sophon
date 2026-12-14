@@ -35,31 +35,70 @@ type auditDependencyRelease struct {
 	Requires             []string
 }
 
-func normalizeAuditFactKeys(values []string) ([]string, error) {
+func (s *Service) normalizeAuditFactKeys(
+	ctx context.Context,
+	projectID string,
+	assetID string,
+	values []string,
+) ([]string, error) {
 	if len(values) > maxAuditFactDependencies {
 		return nil, fmt.Errorf("依赖 Fact key 不能超过 %d 个", maxAuditFactDependencies)
 	}
 	result := make([]string, 0, len(values))
 	seen := map[string]bool{}
 	for _, value := range values {
-		value = strings.TrimSpace(value)
-		value = strings.TrimPrefix(value, "fact:")
-		value = strings.TrimSpace(value)
-		if value == "" {
-			return nil, fmt.Errorf("Fact key 不能为空")
+		ref, err := database.ParseProjectFactDependencyRef(value)
+		if err != nil {
+			return nil, err
 		}
-		key, err := normalizeProjectFactKey(value, "general", "")
+		ref = ref.WithDefaultAsset(assetID)
+		key, err := normalizeProjectFactKey(ref.FactKey, "general", "")
 		if err != nil {
 			return nil, err
 		}
 		if !strings.Contains(key, "/") {
 			return nil, fmt.Errorf("Fact key %q 必须使用受支持的分类前缀", value)
 		}
-		if seen[key] {
-			return nil, fmt.Errorf("Fact key 重复: %s", key)
+		factAssetID := ref.AssetID
+		if ref.Scope == database.ProjectFactDependencyScopeProject {
+			factAssetID = ""
 		}
-		seen[key] = true
-		result = append(result, key)
+		candidates := []string{ref.FactKey, key}
+		if index := strings.Index(key, "/"); index >= 0 && index < len(key)-1 {
+			legacy := key[index+1:]
+			candidates = append(candidates, legacy, strings.ReplaceAll(legacy, "-", "_"))
+		}
+		resolvedKey := key
+		for _, candidate := range candidates {
+			candidate = strings.TrimSpace(candidate)
+			if candidate == "" {
+				continue
+			}
+			fact, loadErr := s.db.GetProjectFactByKey(ctx, projectID, factAssetID, candidate)
+			if loadErr != nil {
+				return nil, loadErr
+			}
+			used, usedErr := s.db.ProjectFactKeyUsedByAuditDAG(
+				ctx,
+				projectID,
+				factAssetID,
+				candidate,
+			)
+			if usedErr != nil {
+				return nil, usedErr
+			}
+			if fact != nil || used {
+				resolvedKey = candidate
+				break
+			}
+		}
+		ref.FactKey = resolvedKey
+		normalized := ref.StringWithDefaultAsset(assetID)
+		if seen[normalized] {
+			return nil, fmt.Errorf("Fact key 重复: %s", normalized)
+		}
+		seen[normalized] = true
+		result = append(result, normalized)
 	}
 	return result, nil
 }
@@ -91,11 +130,11 @@ func (s *Service) resolveAuditDependencyDecision(
 		return decision, fmt.Errorf("analysis_phase 必须是 inventory/mapping/analysis/verification")
 	}
 	var err error
-	decision.Requires, err = normalizeAuditFactKeys(requires)
+	decision.Requires, err = s.normalizeAuditFactKeys(ctx, projectID, assetID, requires)
 	if err != nil {
 		return decision, fmt.Errorf("requires 无效: %w", err)
 	}
-	decision.Produces, err = normalizeAuditFactKeys(produces)
+	decision.Produces, err = s.normalizeAuditFactKeys(ctx, projectID, assetID, produces)
 	if err != nil {
 		return decision, fmt.Errorf("produces 无效: %w", err)
 	}
@@ -128,13 +167,13 @@ func (s *Service) resolveAuditDependencyDecision(
 	if len(decision.Requires) == 0 {
 		decision.Requires = []string{auditFactArtifactInventory}
 	}
-	missing := make([]string, 0)
-	for _, key := range decision.Requires {
-		if !factKeys[key] {
-			missing = append(missing, key)
-		}
-	}
-	if len(missing) > 0 {
+	ready, missing := NewPlanningRegistry(s).dependenciesReady(
+		ctx,
+		projectID,
+		assetID,
+		decision.Requires,
+	)
+	if !ready {
 		decision.Blocked = true
 		decision.Reason = "dependency_wait:" + strings.Join(missing, ",")
 	}
@@ -165,31 +204,15 @@ func (s *Service) releaseDependentAuditHypotheses(
 	if len(blocked) == 0 {
 		return nil, nil
 	}
-	factsByAsset := map[string]map[string]bool{}
+	registry := NewPlanningRegistry(s)
 	released := make([]auditDependencyRelease, 0)
 	for _, item := range blocked {
-		assetID := strings.TrimSpace(item.AssetID)
-		factKeys, ok := factsByAsset[assetID]
-		if !ok {
-			facts, loadErr := s.db.ListAuditDependencyFactsByAsset(ctx, projectID, assetID)
-			if loadErr != nil {
-				return released, loadErr
-			}
-			factKeys = make(map[string]bool, len(facts))
-			for _, fact := range facts {
-				if auditFactSatisfiesDependency(fact) {
-					factKeys[strings.TrimSpace(fact.Key)] = true
-				}
-			}
-			factsByAsset[assetID] = factKeys
-		}
-		ready := true
-		for _, key := range item.Requires {
-			if !factKeys[strings.TrimSpace(key)] {
-				ready = false
-				break
-			}
-		}
+		ready, _ := registry.dependenciesReady(
+			ctx,
+			projectID,
+			strings.TrimSpace(item.AssetID),
+			item.Requires,
+		)
 		if !ready {
 			continue
 		}

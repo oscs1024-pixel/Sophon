@@ -56,6 +56,27 @@ func TestGlobalLLMErrorTripsCircuitAndDisablesRetry(t *testing.T) {
 	}
 }
 
+func TestRoleLLMCircuitsAreIsolated(t *testing.T) {
+	service := newSubAgentTestService(t)
+	service.resetLLMCircuit()
+	err := errors.New("LLM status code: 503 service unavailable")
+	if got := service.observeLLMErrorForRole("planner", err); !isGlobalLLMError(got) {
+		t.Fatalf("Planner 模型错误应打开 Planner 熔断: %v", got)
+	}
+	if circuitErr := service.checkLLMCircuitForRole("planner"); !isGlobalLLMError(circuitErr) {
+		t.Fatalf("Planner 熔断未生效: %v", circuitErr)
+	}
+	for _, role := range []string{"main", "worker"} {
+		if circuitErr := service.checkLLMCircuitForRole(role); circuitErr != nil {
+			t.Fatalf("%s 角色不应被 Planner 熔断影响: %v", role, circuitErr)
+		}
+	}
+	service.markLLMHealthyForRole("planner")
+	if circuitErr := service.checkLLMCircuitForRole("planner"); circuitErr != nil {
+		t.Fatalf("Planner 熔断恢复失败: %v", circuitErr)
+	}
+}
+
 type streamFallbackTestModel struct {
 	streamCalls   atomic.Int64
 	generateCalls atomic.Int64
@@ -136,13 +157,21 @@ func TestConfirmLLMKeyHealthyClearsCircuitAndKeyCooldown(t *testing.T) {
 	pool.now = func() time.Time { return time.Unix(100, 0) }
 	pool.markFailure(0, llmKeyFailureTransient, 0)
 	service.llmKeys = pool
-	service.llmCircuitUntil = time.Now().Add(time.Minute)
-	service.llmCircuitReason = "模型网关 unavailable"
+	service.llmCircuits = map[string]llmCircuitState{
+		"main":    {until: time.Now().Add(time.Minute), reason: "模型网关 unavailable"},
+		"planner": {until: time.Now().Add(time.Minute), reason: "模型网关 unavailable"},
+		"worker":  {until: time.Now().Add(time.Minute), reason: "模型网关 unavailable"},
+	}
 
 	service.ConfirmLLMKeyHealthy("key-a")
 
 	if err := service.checkLLMCircuit(); err != nil {
 		t.Fatalf("设置页探活成功后应关闭全局熔断: %v", err)
+	}
+	for _, role := range []string{"planner", "worker"} {
+		if err := service.checkLLMCircuitForRole(role); err != nil {
+			t.Fatalf("设置页探活成功后应关闭 %s 熔断: %v", role, err)
+		}
 	}
 	if snapshot := pool.snapshot(); snapshot.Cooling != 0 {
 		t.Fatalf("已确认健康的 Key 不应继续冷却: %+v", snapshot)

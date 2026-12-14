@@ -48,6 +48,7 @@ func TestProjectFactsAreScopedByAsset(t *testing.T) {
 		{
 			ID: "fact-a", ProjectID: project.ID, AssetID: "asset-a",
 			FactType: "service", Key: "service.fingerprint", Value: "nginx 1.18",
+			Relation:   "intent:intent-a",
 			Confidence: 90, CreatedAt: now, UpdatedAt: now,
 		},
 		{
@@ -86,6 +87,24 @@ func TestProjectFactsAreScopedByAsset(t *testing.T) {
 	factB, err := db.GetProjectFactByKey(ctx, project.ID, "asset-b", "service.fingerprint")
 	if err != nil || factB == nil || factB.Value != "nginx 1.24" {
 		t.Fatalf("资产 B 同 key 事实错误: %+v, err=%v", factB, err)
+	}
+	intentFacts, err := db.CountProjectFactsForIntent(
+		ctx,
+		project.ID,
+		"asset-a",
+		"intent-a",
+	)
+	if err != nil || intentFacts != 1 {
+		t.Fatalf("按 Intent 统计资产事实失败: count=%d err=%v", intentFacts, err)
+	}
+	otherIntentFacts, err := db.CountProjectFactsForIntent(
+		ctx,
+		project.ID,
+		"asset-a",
+		"intent-b",
+	)
+	if err != nil || otherIntentFacts != 0 {
+		t.Fatalf("其他 Intent 不应命中事实: count=%d err=%v", otherIntentFacts, err)
 	}
 	projectFact, err := db.GetProjectFactByKey(ctx, project.ID, "", "service.fingerprint")
 	if err != nil || projectFact != nil {

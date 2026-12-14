@@ -291,6 +291,7 @@ func isTurnWriteTool(toolName string) bool {
 		"project_record_fact", "project_report_finding", "project_update_finding",
 		"project_retest_finding", "project_verify_finding", "project_insert_assets",
 		"project_upsert_entity", "project_link_entities", "project_add_intent",
+		"project_focus_asset",
 		"project_add_hint", "project_update_goal", "project_update_intent",
 		"project_plan_hypotheses", planningDecisionToolName, "planner_todo_update", "project_sync_graph":
 		return true

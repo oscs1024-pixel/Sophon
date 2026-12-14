@@ -348,6 +348,11 @@ func (s *Service) updateIntentTool() tool.BaseTool {
 			if node.Kind != "intent" {
 				return "", fmt.Errorf("节点 %s 不是意图节点（kind=%s）", intentID, node.Kind)
 			}
+			detail := truncateProjectText(request.Detail, projectToolLongText)
+			if detail != "" &&
+				normalizeMemoryText(detail) != normalizeMemoryText(node.Detail) {
+				node.Detail = detail
+			}
 			status := strings.ToLower(strings.TrimSpace(request.Status))
 			if status != "" {
 				if !graphNodeStatuses["intent"][status] {
@@ -357,9 +362,6 @@ func (s *Service) updateIntentTool() tool.BaseTool {
 					return "", fmt.Errorf("标记 exhausted 必须提供 detail，说明已尝试的替代路径和穷尽依据")
 				}
 				node.Status = status
-			}
-			if detail := truncateProjectText(request.Detail, projectToolLongText); detail != "" {
-				node.Detail = detail
 			}
 			node.UpdatedAt = time.Now().UTC()
 			if err := s.db.UpdateProjectGraphNode(ctx, *node); err != nil {

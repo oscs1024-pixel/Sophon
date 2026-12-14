@@ -209,14 +209,14 @@ func (s *Service) EvaluateMissionCompletion(
 
 	conversationID := strings.TrimSpace(execctx.ConversationID(ctx))
 	if policy.RequirePendingClear {
-		pendingTriggers, err := s.db.CountPendingAgentTriggersForProject(ctx, projectID)
+		pendingEvents, err := s.countPendingPlannerEvents(ctx, projectID, userID)
 		if err != nil {
-			return nil, fmt.Errorf("读取项目 Pending Trigger 失败: %w", err)
+			return nil, fmt.Errorf("读取项目 Pending MissionEvent 失败: %w", err)
 		}
-		if pendingTriggers > 0 {
+		if pendingEvents > 0 {
 			decision.MissingChecks = append(
 				decision.MissingChecks,
-				fmt.Sprintf("项目仍有 %d 个 Pending Trigger 未消费", pendingTriggers),
+				fmt.Sprintf("项目仍有 %d 个 Pending MissionEvent 未消费", pendingEvents),
 			)
 		}
 	}

@@ -20,6 +20,7 @@ func TestAssetFocusBudgetBlocksByElapsedTime(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建资产失败: %v", err)
 	}
+	markProjectAssetsHTTPReadyForTest(t, service.db, "project-tools", "user-1")
 	if _, err := service.db.ClaimNextProjectAssetWork(
 		ctx, "project-tools", "user-1", "conv-tools", "run-budget-time", time.Minute,
 	); err != nil {
@@ -57,6 +58,7 @@ func TestAssetFocusBudgetBlocksAtThirtyHypotheses(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建资产失败: %v", err)
 	}
+	markProjectAssetsHTTPReadyForTest(t, service.db, "project-tools", "user-1")
 	if _, err := service.db.ClaimNextProjectAssetWork(
 		ctx, "project-tools", "user-1", "conv-tools", "run-budget-count", time.Minute,
 	); err != nil {
@@ -466,6 +468,50 @@ func TestBlockedIntentWithTerminalChildStillSpawnsAlternative(t *testing.T) {
 	}
 	if created != 1 {
 		t.Fatalf("终态子节点不能算有效替代，应新建 1 条，实际 %d", created)
+	}
+}
+
+func TestBlockedIntentAlternativeGetsSchedulableExecutionScope(t *testing.T) {
+	enableAutomaticBlockedAlternativesForTest(t)
+	service, ctx := openProjectToolService(t, true)
+	now := time.Now().UTC()
+	if err := service.db.CreateAsset(ctx, database.Asset{
+		ID: "asset-blocked-schedulable", ProjectID: "project-tools", OwnerUserID: "user-1",
+		Name: "Web 目标", Kind: "url", Value: "https://blocked.example.com",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("创建资产失败: %v", err)
+	}
+	blocked := database.GraphNode{
+		ID: "blocked-schedulable", ProjectID: "project-tools", Kind: "intent",
+		Title: "阻塞 Web 意图", Status: "blocked", AssetID: "asset-blocked-schedulable",
+		CreatedAt: now, UpdatedAt: now,
+	}
+	if _, err := service.db.UpsertProjectGraphNode(ctx, blocked); err != nil {
+		t.Fatalf("创建阻塞意图失败: %v", err)
+	}
+	created, err := service.spawnBlockedIntentAlternatives(ctx, "project-tools", &blocked)
+	if err != nil || created != 1 {
+		t.Fatalf("派生替代意图失败: created=%d err=%v", created, err)
+	}
+	alternative, err := service.db.GetProjectGraphNodeBySourceRef(
+		ctx,
+		"project-tools",
+		"intent",
+		"asset-blocked-schedulable",
+		"blocked:"+blocked.ID+":alternative",
+	)
+	if err != nil || alternative == nil {
+		t.Fatalf("读取替代意图失败: %+v err=%v", alternative, err)
+	}
+	hypothesis, err := service.db.GetProjectTestResultByIntentID(
+		ctx,
+		"project-tools",
+		alternative.ID,
+	)
+	if err != nil || hypothesis == nil ||
+		hypothesis.ExecutionScope != database.ProjectExecutionScopeWebAsset {
+		t.Fatalf("替代意图缺少可调度执行域: %+v err=%v", hypothesis, err)
 	}
 }
 

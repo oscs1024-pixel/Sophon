@@ -16,6 +16,9 @@ const (
 	AgentRoleWorker   = "worker"
 	AgentRoleSystem   = "system"
 	agentSessionIDMax = 240
+
+	assetGuardSessionAgentID = "system-asset-guard"
+	assetGuardSessionName    = "资产守卫"
 )
 
 type AgentSession struct {
@@ -75,26 +78,36 @@ func EnsureCoreAgentSessions(ctx context.Context, db *DB, conversationID string)
 	}
 	now := time.Now().UTC()
 	for _, item := range []struct {
-		role  string
-		title string
+		role      string
+		title     string
+		agentID   string
+		agentName string
 	}{
-		{AgentRoleMain, "主 Agent"},
-		{AgentRolePlanner, "规划 Planner"},
-		{AgentRoleSystem, "系统事件"},
+		{AgentRoleMain, "主 Agent", "", ""},
+		{AgentRolePlanner, "规划 Planner", "", ""},
+		{AgentRoleSystem, assetGuardSessionName, assetGuardSessionAgentID, assetGuardSessionName},
+		{AgentRoleSystem, "系统事件", "", ""},
 	} {
 		if executionLane == ConversationLaneFast && item.role != AgentRoleMain {
 			continue
 		}
+		parentSessionID := ""
+		if item.role != AgentRoleMain {
+			parentSessionID = AgentSessionID(conversationID, AgentRoleMain, "", "")
+		}
 		session := AgentSession{
-			ID:             AgentSessionID(conversationID, item.role, "", ""),
-			ConversationID: conversationID,
-			Role:           item.role,
-			Title:          item.title,
-			Status:         "idle",
-			Metadata:       map[string]interface{}{},
-			CreatedAt:      now,
-			UpdatedAt:      now,
-			LastActivityAt: now,
+			ID:              AgentSessionID(conversationID, item.role, item.agentID, ""),
+			ConversationID:  conversationID,
+			Role:            item.role,
+			Title:           item.title,
+			Status:          "idle",
+			AgentID:         item.agentID,
+			AgentName:       item.agentName,
+			ParentSessionID: parentSessionID,
+			Metadata:        map[string]interface{}{},
+			CreatedAt:       now,
+			UpdatedAt:       now,
+			LastActivityAt:  now,
 		}
 		if err := db.insertAgentSessionIfMissing(ctx, session); err != nil {
 			return err
@@ -152,8 +165,9 @@ func (db *DB) ListAgentSessions(ctx context.Context, conversationID string) ([]A
 		 ORDER BY CASE role
 			WHEN 'mainagent' THEN 0
 			WHEN 'planner' THEN 1
-			WHEN 'system' THEN 2
-			ELSE 3 END,
+			WHEN 'system' AND agent_id = 'system-asset-guard' THEN 2
+			WHEN 'system' THEN 3
+			ELSE 4 END,
 			last_activity_at DESC, id ASC`,
 		conversationID,
 	)
@@ -192,6 +206,33 @@ func (db *DB) ListAgentSessions(ctx context.Context, conversationID string) ([]A
 		items = append(items, item)
 	}
 	return items, rows.Err()
+}
+
+func (db *DB) ReconcileWorkerAgentSessionTerminalStatuses(ctx context.Context) (int64, error) {
+	now := time.Now().UTC().Unix()
+	result, err := db.ExecContext(
+		ctx,
+		`UPDATE agent_sessions
+		 SET status = 'completed',
+		     updated_at = MAX(updated_at, ?)
+		 WHERE role = 'worker'
+		   AND hypothesis_id <> ''
+		   AND status IN ('running', 'waiting', 'paused', 'failed')
+		   AND EXISTS (
+		     SELECT 1
+		     FROM conversations c
+		     JOIN project_test_results r
+		       ON r.project_id = c.project_id
+		      AND r.id = agent_sessions.hypothesis_id
+		     WHERE c.id = agent_sessions.conversation_id
+		       AND r.status IN ('tested_clean', 'confirmed', 'suspicious', 'blocked', 'exhausted')
+		   )`,
+		now,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
 }
 
 // PauseProjectAgentSessions settles all active session projections for a
@@ -468,6 +509,21 @@ func (db *DB) ListAgentSessionDetailsAfter(
 	return items, cursor, rows.Err()
 }
 
+func (db *DB) LatestAgentSessionDetailSequence(
+	ctx context.Context,
+	conversationID string,
+) (int64, error) {
+	var sequence int64
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT COALESCE(MAX(rowid), 0)
+		 FROM process_details
+		 WHERE conversation_id = ?`,
+		strings.TrimSpace(conversationID),
+	).Scan(&sequence)
+	return sequence, err
+}
+
 func (db *DB) ensureAgentSessionSchema(ctx context.Context) error {
 	if _, err := db.ExecContext(
 		ctx,
@@ -664,7 +720,9 @@ func agentSessionFromDetail(detail ProcessDetail) AgentSession {
 	case "subagent.completed":
 		status = "completed"
 	case "subagent.failed":
-		status = "failed"
+		if status == "" {
+			status = "failed"
+		}
 	case "tool_call", "tool_result", "reasoning", "thinking":
 		if status == "" {
 			status = "running"

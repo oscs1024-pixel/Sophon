@@ -117,3 +117,89 @@ func TestPlannerTodoReplaceAndList(t *testing.T) {
 		t.Fatalf("替换 Planner Todo 失败: %+v err=%v", items, err)
 	}
 }
+
+func TestPlannerTodoReconcilesFromHypothesisState(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "planner-todo-reconcile.db"))
+	if err != nil {
+		t.Fatalf("打开数据库失败: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if err := db.CreateProject(ctx, Project{
+		ID: "project-todo-reconcile", OwnerUserID: "user-1", Name: "Todo Reconcile",
+		Status: "active", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CreateConversation(ctx, Conversation{
+		ID: "conv-todo-reconcile", OwnerUserID: "user-1", ProjectID: "project-todo-reconcile",
+		Title: "Todo Reconcile", CreatedAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []ProjectTestResult{
+		{
+			ID: "hypothesis-todo-open", ProjectID: "project-todo-reconcile",
+			Dimension: "open", Technique: "test", Status: "untested",
+			ExecutionState: ProjectExecutionOpen, OutcomeState: ProjectOutcomeUnknown,
+			IntentID: "intent-todo-open", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "hypothesis-todo-running", ProjectID: "project-todo-reconcile",
+			Dimension: "running", Technique: "test", Status: "running",
+			ExecutionState: ProjectExecutionRunning, OutcomeState: ProjectOutcomeUnknown,
+			IntentID: "intent-todo-running", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "hypothesis-todo-clean", ProjectID: "project-todo-reconcile",
+			Dimension: "clean", Technique: "test", Status: "tested_clean",
+			ExecutionState: ProjectExecutionDone, OutcomeState: ProjectOutcomeClean,
+			IntentID: "intent-todo-clean", CreatedAt: now, UpdatedAt: now,
+		},
+		{
+			ID: "hypothesis-todo-blocked", ProjectID: "project-todo-reconcile",
+			Dimension: "blocked", Technique: "test", Status: "blocked",
+			ExecutionState: ProjectExecutionDone, OutcomeState: ProjectOutcomeUnknown,
+			IntentID: "intent-todo-blocked", CreatedAt: now, UpdatedAt: now,
+		},
+	} {
+		if _, err := db.UpsertProjectTestResult(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.ReplaceAgentPlannerTodos(
+		ctx,
+		"conv-todo-reconcile",
+		"project-todo-reconcile",
+		[]AgentPlannerTodo{
+			{Content: "open", Status: PlannerTodoInProgress, SourceIntentID: "intent-todo-open"},
+			{Content: "running", Status: PlannerTodoPending, SourceIntentID: "intent-todo-running"},
+			{Content: "clean", Status: PlannerTodoInProgress, SourceIntentID: "intent-todo-clean"},
+			{Content: "blocked", Status: PlannerTodoInProgress, SourceIntentID: "intent-todo-blocked"},
+			{Content: "missing", Status: PlannerTodoInProgress, SourceIntentID: "intent-todo-missing"},
+		},
+	); err != nil {
+		t.Fatal(err)
+	}
+	items, err := db.ListAgentPlannerTodos(ctx, "conv-todo-reconcile")
+	if err != nil || len(items) != 5 {
+		t.Fatalf("读取 Todo 失败: %+v err=%v", items, err)
+	}
+	got := map[string]string{}
+	for _, item := range items {
+		got[item.Content] = item.Status
+	}
+	want := map[string]string{
+		"open":    PlannerTodoPending,
+		"running": PlannerTodoInProgress,
+		"clean":   PlannerTodoCompleted,
+		"blocked": PlannerTodoBlocked,
+		"missing": PlannerTodoStale,
+	}
+	for content, status := range want {
+		if got[content] != status {
+			t.Fatalf("Todo %s 状态错误: got=%s want=%s all=%+v", content, got[content], status, items)
+		}
+	}
+}

@@ -4,18 +4,69 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/projectdiscovery/goflags"
+	"github.com/projectdiscovery/httpx/common/customheader"
 	"github.com/projectdiscovery/httpx/runner"
 )
+
+type embeddedHTTPXRequest struct {
+	Method  string
+	Headers map[string]string
+	Body    string
+}
+
+type embeddedHTTPXConfig struct {
+	MaxResponseBodySize     int
+	ResponseBodyPreviewSize int
+	StoreResponse           bool
+	ResponseInStdout        bool
+	Threads                 int
+	RateLimit               int
+}
 
 func (s *Service) runEmbeddedHTTPX(
 	ctx context.Context,
 	targets []string,
 	includeScreenshot bool,
+) ([]runner.Result, error) {
+	return s.runEmbeddedHTTPXRequest(
+		ctx,
+		targets,
+		embeddedHTTPXRequest{Method: "GET"},
+		includeScreenshot,
+	)
+}
+
+func (s *Service) runEmbeddedHTTPXRequest(
+	ctx context.Context,
+	targets []string,
+	request embeddedHTTPXRequest,
+	includeScreenshot bool,
+) ([]runner.Result, error) {
+	return s.runEmbeddedHTTPXRequestConfigured(
+		ctx,
+		targets,
+		request,
+		includeScreenshot,
+		embeddedHTTPXConfig{
+			MaxResponseBodySize: int(^uint(0) >> 1),
+			StoreResponse:       true,
+			ResponseInStdout:    true,
+		},
+	)
+}
+
+func (s *Service) runEmbeddedHTTPXRequestConfigured(
+	ctx context.Context,
+	targets []string,
+	request embeddedHTTPXRequest,
+	includeScreenshot bool,
+	config embeddedHTTPXConfig,
 ) ([]runner.Result, error) {
 	if s == nil {
 		return nil, fmt.Errorf("HTTP 探测服务不可用")
@@ -41,15 +92,42 @@ func (s *Service) runEmbeddedHTTPX(
 	if proxyURL != nil {
 		proxy = proxyURL.String()
 	}
+	method := strings.ToUpper(strings.TrimSpace(request.Method))
+	if method == "" {
+		method = "GET"
+	}
+	headers := make(customheader.CustomHeaders, 0, len(request.Headers))
+	headerNames := make([]string, 0, len(request.Headers))
+	for name := range request.Headers {
+		headerNames = append(headerNames, name)
+	}
+	sort.Strings(headerNames)
+	for _, name := range headerNames {
+		headers = append(headers, name+": "+request.Headers[name])
+	}
+	maxResponseSize := config.MaxResponseBodySize
+	if maxResponseSize <= 0 {
+		maxResponseSize = int(^uint(0) >> 1)
+	}
+	threads := config.Threads
+	if threads <= 0 {
+		threads = 10
+	}
+	rateLimit := config.RateLimit
+	if rateLimit <= 0 {
+		rateLimit = 50
+	}
 	var (
 		resultsMu sync.Mutex
 		results   = make([]runner.Result, 0, len(targets))
 	)
 	options := &runner.Options{
+		CustomHeaders:             headers,
 		InputTargetHost:           goflags.StringSlice(targets),
-		Methods:                   "GET",
-		Threads:                   10,
-		RateLimit:                 50,
+		Methods:                   method,
+		RequestBody:               request.Body,
+		Threads:                   threads,
+		RateLimit:                 rateLimit,
 		Timeout:                   10,
 		Retries:                   0,
 		Delay:                     0,
@@ -70,11 +148,11 @@ func (s *Service) runEmbeddedHTTPX(
 		StoreChain:                true,
 		ChainInStdout:             true,
 		ResponseHeadersInStdout:   true,
-		ResponseInStdout:          true,
-		MaxResponseBodySizeToRead: 1024 * 1024,
-		MaxResponseBodySizeToSave: 1024 * 1024,
-		ResponseBodyPreviewSize:   256 * 1024,
-		StoreResponse:             true,
+		ResponseInStdout:          config.ResponseInStdout,
+		MaxResponseBodySizeToRead: maxResponseSize,
+		MaxResponseBodySizeToSave: maxResponseSize,
+		ResponseBodyPreviewSize:   config.ResponseBodyPreviewSize,
+		StoreResponse:             config.StoreResponse,
 		StoreResponseDir:          workDir,
 		Screenshot:                includeScreenshot,
 		UseInstalledChrome:        includeScreenshot,
@@ -100,8 +178,25 @@ func (s *Service) runEmbeddedHTTPX(
 	if err != nil {
 		return nil, fmt.Errorf("初始化 HTTP 探测引擎失败: %w", err)
 	}
-	defer engine.Close()
-	engine.RunEnumeration()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		engine.RunEnumeration()
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		engine.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+		resultsMu.Lock()
+		copied := append([]runner.Result(nil), results...)
+		resultsMu.Unlock()
+		return copied, ctx.Err()
+	}
+	engine.Close()
 	resultsMu.Lock()
 	copied := append([]runner.Result(nil), results...)
 	resultsMu.Unlock()
@@ -141,6 +236,7 @@ func httpRequestOutputFromRunnerResult(result runner.Result) httpRequestOutput {
 		FinalURL:        result.FinalURL,
 		Scheme:          result.Scheme,
 		Host:            result.Host,
+		IP:              firstNonEmpty(result.HostIP, firstString(result.A), firstString(result.AAAA)),
 		Path:            result.Path,
 		Port:            result.Port,
 		Title:           result.Title,

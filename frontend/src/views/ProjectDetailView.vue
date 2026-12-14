@@ -899,13 +899,16 @@ function assetHTTPState(asset: AssetOverview) {
   if (profile.duplicateOfAssetId) {
     return t('project.assetHTTPDuplicate')
   }
+  if (profile.statusCode) {
+    return `HTTP ${profile.statusCode}`
+  }
   if (profile.probeState === 'pending' || profile.probeState === 'stale') {
     return t('project.assetHTTPPending')
   }
   if (profile.probeState === 'triage_failed') {
     return t('project.assetHTTPFailed')
   }
-  return profile.statusCode ? `HTTP ${profile.statusCode}` : t('project.assetHTTPReady')
+  return t('project.assetHTTPReady')
 }
 
 async function loadIntentPage() {

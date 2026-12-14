@@ -7,6 +7,7 @@ import (
 	"log"
 	"net"
 	"reflect"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -17,11 +18,11 @@ import (
 
 const (
 	assetHTTPTriageInterval = 15 * time.Second
-	assetHTTPTriageLimit    = 200
-	assetHTTPTriageTimeout  = 10 * time.Minute
+	assetHTTPTriageLimit    = 10
 	assetHTTPTriageMaxDelay = 30 * time.Minute
 	assetHTTPTriageDefer    = 5 * time.Minute
-	assetHTTPTriageWorkers  = 2
+	assetHTTPTriageWorkers  = 1
+	assetReadyPlannerWake   = 30 * time.Second
 )
 
 type assetTriageState struct {
@@ -49,8 +50,8 @@ type AssetIntakeResult struct {
 }
 
 // IngestProjectAssets is the single write path for user, Agent and external
-// asset discovery. It normalizes before deduplication and wakes project
-// orchestrations after the queue has been synchronized.
+// asset discovery. It normalizes before deduplication and schedules HTTP
+// triage after the queue has been synchronized.
 func (s *Service) IngestProjectAssets(
 	ctx context.Context,
 	userID string,
@@ -153,10 +154,12 @@ func (s *Service) IngestProjectAssets(
 		result.Assets = append(result.Assets, item)
 		existingByValue[key] = item
 	}
-	if result.Created > 0 {
+	if result.Created > 0 || result.Duplicate > 0 {
 		if err := s.db.SyncProjectAssetWork(ctx, projectID, userID); err != nil {
 			return nil, fmt.Errorf("同步资产工作队列失败: %w", err)
 		}
+	}
+	if result.Created > 0 {
 		s.syncProjectGraph(ctx, projectID, userID)
 	}
 	if result.Created > 0 || result.Duplicate > 0 {
@@ -205,7 +208,6 @@ func (s *Service) requestAssetHTTPTriageWake(userID string, projectID string) er
 	s.assetTriageState[key] = state
 	s.assetTriageRunMu.Unlock()
 	s.signalAssetHTTPTriage()
-	s.WakeProjectOrchestrations(projectID)
 	return nil
 }
 
@@ -254,6 +256,7 @@ func (s *Service) runAssetHTTPTriageWorker(ctx context.Context) {
 }
 
 func (s *Service) runAssetHTTPTriagePass(ctx context.Context) {
+	defer debug.FreeOSMemory()
 	const pageSize = 100
 	sem := make(chan struct{}, assetHTTPTriageWorkers)
 	var wg sync.WaitGroup
@@ -334,7 +337,22 @@ func (s *Service) runAssetHTTPTriageTarget(
 		s.deferAssetHTTPTriage(key)
 		return
 	}
+	log.Printf(
+		"asset HTTP triage batch start project=%s assets=%d concurrency=%d timeout=%s",
+		target.ProjectID,
+		len(assets),
+		autoTriageConcurrency,
+		autoTriageBatchTimeout(len(assets)),
+	)
+	startedAt := time.Now()
 	err = s.runProjectAssetHTTPTriage(triageCtx, target.ProjectID, target.OwnerUserID, assets)
+	log.Printf(
+		"asset HTTP triage batch end project=%s assets=%d elapsed=%s err=%v",
+		target.ProjectID,
+		len(assets),
+		time.Since(startedAt).Round(time.Millisecond),
+		err,
+	)
 	if err != nil && ctx.Err() == nil && triageCtx.Err() == nil {
 		log.Printf(
 			"asset HTTP triage failed: project=%s assets=%d err=%v",
@@ -353,6 +371,7 @@ func (s *Service) runAssetHTTPTriageTarget(
 	}
 	if len(assets) >= assetHTTPTriageLimit {
 		s.recordAssetHTTPTriageResult(key, nil)
+		s.signalAssetHTTPTriage()
 		return
 	}
 	remaining, remainingErr := s.db.ListAssetsNeedingHTTPTriage(
@@ -381,8 +400,7 @@ func (s *Service) runProjectAssetHTTPTriage(
 	if conversation == nil {
 		return fmt.Errorf("Triage 会话创建失败")
 	}
-	triageCtx, cancel := context.WithTimeout(ctx, assetHTTPTriageTimeout)
-	defer cancel()
+	triageCtx := ctx
 	triageCtx = execctx.WithConversationID(triageCtx, conversation.ID)
 	triageCtx = execctx.WithUserID(triageCtx, userID)
 	triageCtx = execctx.WithProjectID(triageCtx, projectID)
@@ -458,6 +476,79 @@ func (s *Service) assetTriageWakeChannel() <-chan struct{} {
 		s.assetTriageWake = make(chan struct{}, 1)
 	}
 	return s.assetTriageWake
+}
+
+func (s *Service) notifyPlannerForReadyAssets(
+	ctx context.Context,
+	projectID string,
+	ownerUserID string,
+) {
+	if s == nil || s.db == nil {
+		return
+	}
+	items, err := s.db.ListReadyRepresentativeAssetIDs(ctx, projectID, ownerUserID)
+	if err != nil {
+		log.Printf("asset ready frontier read failed project=%s: %v", projectID, err)
+		return
+	}
+	current := make(map[string]bool, len(items))
+	for _, assetID := range items {
+		current[assetID] = true
+	}
+	key := assetTriageProjectKey(ownerUserID, projectID)
+	s.assetReadyWakeMu.Lock()
+	if s.assetReadySeen == nil {
+		s.assetReadySeen = map[string]map[string]bool{}
+	}
+	previous := s.assetReadySeen[key]
+	hasNew := false
+	for assetID := range current {
+		if !previous[assetID] {
+			hasNew = true
+			break
+		}
+	}
+	s.assetReadySeen[key] = current
+	s.assetReadyWakeMu.Unlock()
+	if !hasNew {
+		return
+	}
+	s.coalesceReadyAssetPlannerWake(projectID)
+}
+
+func (s *Service) coalesceReadyAssetPlannerWake(projectID string) {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		return
+	}
+	now := time.Now().UTC()
+	s.assetReadyWakeMu.Lock()
+	if s.assetReadyWakeLast == nil {
+		s.assetReadyWakeLast = map[string]time.Time{}
+	}
+	if s.assetReadyWakeTimer == nil {
+		s.assetReadyWakeTimer = map[string]*time.Timer{}
+	}
+	last := s.assetReadyWakeLast[projectID]
+	if last.IsZero() || now.Sub(last) >= assetReadyPlannerWake {
+		s.assetReadyWakeLast[projectID] = now
+		s.assetReadyWakeMu.Unlock()
+		s.WakeProjectOrchestrations(projectID)
+		return
+	}
+	if s.assetReadyWakeTimer[projectID] != nil {
+		s.assetReadyWakeMu.Unlock()
+		return
+	}
+	delay := assetReadyPlannerWake - now.Sub(last)
+	s.assetReadyWakeTimer[projectID] = time.AfterFunc(delay, func() {
+		s.assetReadyWakeMu.Lock()
+		s.assetReadyWakeLast[projectID] = time.Now().UTC()
+		delete(s.assetReadyWakeTimer, projectID)
+		s.assetReadyWakeMu.Unlock()
+		s.WakeProjectOrchestrations(projectID)
+	})
+	s.assetReadyWakeMu.Unlock()
 }
 
 func assetTriageProjectKey(userID, projectID string) string {

@@ -25,7 +25,7 @@ const (
 	llmKeyProbeTimeout         = 20 * time.Second
 	llmKeyProbeMaxConcurrent   = 4
 	llmKeyProbeResponseMaxSize = 64 * 1024
-	llmKeyProbeCooldown        = 30 * time.Second
+	llmKeyProbeCooldown        = 1 * time.Second
 
 	llmKeyStatusUnknown = "unknown"
 	llmKeyStatusHealthy = "healthy"

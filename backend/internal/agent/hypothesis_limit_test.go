@@ -98,6 +98,7 @@ func TestPlanHypothesesEnforcesPerAssetActiveLimit(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("创建资产失败: %v", err)
 	}
+	markProjectAssetsHTTPReadyForTest(t, service.db, "project-tools", "user-1")
 	if _, err := service.db.ClaimNextProjectAssetWork(
 		ctx, "project-tools", "user-1", "conv-tools", "run-plan-cap", time.Minute,
 	); err != nil {

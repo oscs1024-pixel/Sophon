@@ -386,7 +386,7 @@ func (s *Service) spawnBlockedIntentAlternatives(
 		sourceRefID = sourceRefID + ":" + randomID()
 	}
 	now := time.Now().UTC()
-	alternative, err := s.db.UpsertProjectGraphNode(ctx, database.GraphNode{
+	alternative := database.GraphNode{
 		ID:        randomID(),
 		ProjectID: projectID,
 		Kind:      "intent",
@@ -402,13 +402,55 @@ func (s *Service) spawnBlockedIntentAlternatives(
 		SourceRefID: sourceRefID,
 		CreatedAt:   now,
 		UpdatedAt:   now,
+	}
+	hypothesis := database.ProjectTestResult{
+		ProjectID:            projectID,
+		AssetID:              intent.AssetID,
+		Dimension:            alternative.Title,
+		Technique:            "blocked_alternative_" + intent.ID,
+		Status:               "open",
+		ExecutionState:       database.ProjectExecutionOpen,
+		IntentID:             alternative.ID,
+		Rationale:            alternative.Detail,
+		OriginConversationID: execctx.ConversationID(ctx),
+		OriginRunID:          execctx.RunID(ctx),
+		Priority:             60,
+		Required:             false,
+		RequiredSpecified:    true,
+		CreatedAt:            now,
+		UpdatedAt:            now,
+	}
+	userID := strings.TrimSpace(execctx.UserID(ctx))
+	if userID == "" {
+		ownerUserID, ownerErr := s.db.GetProjectOwnerUserID(ctx, projectID)
+		if ownerErr != nil {
+			return 0, fmt.Errorf("读取项目 Owner 失败: %w", ownerErr)
+		}
+		userID = ownerUserID
+	}
+	if err := s.ensureWorkProfileForIntent(ctx, userID, projectID, &hypothesis); err != nil {
+		return 0, fmt.Errorf("初始化替代意图执行域失败: %w", err)
+	}
+	saved, err := NewPlanningRegistry(s).CommitPreparedDirection(ctx, PreparedDirectionRequest{
+		ProjectID: projectID,
+		Direction: PreparedDirection{
+			AssetID:    alternative.AssetID,
+			IntentNode: alternative,
+			Edges: []database.GraphEdge{{
+				ID:        randomID(),
+				ProjectID: projectID,
+				SrcID:     intent.ID,
+				DstID:     alternative.ID,
+				Rel:       "derived_from",
+				CreatedAt: now,
+			}},
+			Hypothesis: hypothesis,
+		},
 	})
 	if err != nil {
 		return 0, err
 	}
-	if err := s.linkGraphEdge(ctx, projectID, intent.ID, alternative.ID, "derived_from"); err != nil {
-		return 0, err
-	}
+	alternative.ID = saved.Hypothesis.IntentID
 	intent.Detail = appendGraphDetail(
 		intent.Detail,
 		fmt.Sprintf("【已派生替代意图】%s", alternative.ID),
